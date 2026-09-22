@@ -1,218 +1,193 @@
 import os
-import logging
+import telebot
 from datetime import datetime
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ConversationHandler, ContextTypes, filters
 from database import (
     get_or_create_user, get_user_instagram_accounts, add_instagram_account,
-    save_scheduled_post, get_user_scheduled_posts, cancel_scheduled_post,
-    get_pending_posts, update_post_status
+    save_scheduled_post, get_user_scheduled_posts, cancel_scheduled_post
 )
-from zernio import schedule_post, cancel_post
+from zernio import schedule_post
 from dotenv import load_dotenv
 
 load_dotenv()
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
+bot = telebot.TeleBot(TELEGRAM_TOKEN)
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+# ذخیره اطلاعات کاربر
+user_data = {}
 
-# حالات گفتگو
-SELECTING_ACTION, WAITING_FOR_MEDIA, WAITING_FOR_CAPTION, WAITING_FOR_COVER, WAITING_FOR_TIME, SELECTING_ACCOUNT, CONFIRMING = range(7)
-SELECTING_POST_TO_CANCEL = range(1)
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """دستور /start - خوشامد می‌گوید"""
-    user = update.effective_user
-    get_or_create_user(user.id, user.username or "Unknown")
+@bot.message_handler(commands=['start'])
+def start(message):
+    """دستور /start"""
+    user_id = message.chat.id
+    user = get_or_create_user(user_id, message.from_user.username)
 
     welcome_text = f"""
-سلام {user.first_name}! 👋
+سلام {message.from_user.first_name}! 👋
 
 من ربات زمان بندی پست اینستاگرام هستم.
 
-می‌تونم کمک کنم تا:
-📱 پست هاتو برای اینستاگرام زمان بندی کنی
-📅 پست های زمان بندی شده رو ببینی
-❌ پست ها رو لغو کنی
-
-برای شروع دستورات رو انتخاب کن:
+دستورات:
+/schedule_post - زمان بندی پست جدید
+/list_posts - لیست پست های زمان بندی شده
+/cancel_post - لغو یک پست
+/help - کمک و راهنما
     """
 
-    keyboard = [
-        [InlineKeyboardButton("📱 زمان بندی پست جدید", callback_data="schedule_new")],
-        [InlineKeyboardButton("📅 لیست پست ها", callback_data="list_posts")],
-        [InlineKeyboardButton("❌ لغو پست", callback_data="cancel_post")],
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    bot.send_message(user_id, welcome_text)
 
-    await update.message.reply_text(welcome_text, reply_markup=reply_markup)
+@bot.message_handler(commands=['help'])
+def help_cmd(message):
+    """دستور /help"""
+    help_text = """
+📱 زمان بندی پست:
+/schedule_post
 
-async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """دکمه های inline رو هندل می‌کنه"""
-    query = update.callback_query
-    await query.answer()
+📅 لیست پست ها:
+/list_posts
 
-    if query.data == "schedule_new":
-        await schedule_post_start(update, context)
-    elif query.data == "list_posts":
-        await list_posts(update, context)
-    elif query.data == "cancel_post":
-        await cancel_post_start(update, context)
+❌ لغو پست:
+/cancel_post
 
-async def schedule_post_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """فرآیند زمان بندی پست رو شروع می‌کنه"""
-    user_id = update.effective_user.id
+---
+
+نحوه استفاده:
+1. /schedule_post رو کلیک کن
+2. پست (عکس/ویدیو) رو بفرست
+3. متن و کپشن رو بنویس
+4. تاریخ و ساعت رو وارد کن
+5. تایید کن!
+    """
+    bot.send_message(message.chat.id, help_text)
+
+@bot.message_handler(commands=['schedule_post'])
+def schedule_post_cmd(message):
+    """شروع فرآیند زمان بندی"""
+    user_id = message.chat.id
     accounts = get_user_instagram_accounts(user_id)
 
     if not accounts:
-        await update.callback_query.edit_message_text(
-            text="ابتدا باید اکانت اینستاگرام‌تو کانکت کنی.\n\nاکانت رو بفرست:"
-        )
-        context.user_data['action'] = 'add_account'
-        return WAITING_FOR_MEDIA
-
-    # اکانت موجود است
-    keyboard = []
-    for account in accounts:
-        keyboard.append([InlineKeyboardButton(account['account_name'], callback_data=f"select_account_{account['id']}")])
-
-    keyboard.append([InlineKeyboardButton("➕ اکانت جدید", callback_data="add_new_account")])
-    reply_markup = InlineKeyboardMarkup(keyboard)
-
-    await update.callback_query.edit_message_text(
-        text="کدام اکانت اینستاگرام؟",
-        reply_markup=reply_markup
-    )
-    return SELECTING_ACCOUNT
-
-async def select_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """اکانت رو انتخاب می‌کنه"""
-    query = update.callback_query
-    await query.answer()
-
-    if query.data == "add_new_account":
-        await query.edit_message_text(text="نام اکانت اینستاگرام‌تو بفرست:")
-        context.user_data['action'] = 'add_account'
-        return WAITING_FOR_MEDIA
-
-    account_id = query.data.split("_")[2]
-    context.user_data['account_id'] = account_id
-
-    await query.edit_message_text(text="الان پست (ویدیو یا عکس) رو بفرست:")
-    return WAITING_FOR_MEDIA
-
-async def receive_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """رسانه (عکس/ویدیو) رو دریافت می‌کنه"""
-    if update.message.photo:
-        file_id = update.message.photo[-1].file_id
-        context.user_data['media_file_id'] = file_id
-        context.user_data['media_type'] = 'photo'
-    elif update.message.video:
-        file_id = update.message.video.file_id
-        context.user_data['media_file_id'] = file_id
-        context.user_data['media_type'] = 'video'
+        msg = bot.send_message(user_id, "ابتدا نام اکانت اینستاگرام‌تو بفرست:")
+        bot.register_next_step_handler(msg, add_account_step)
     else:
-        await update.message.reply_text("لطفا عکس یا ویدیو بفرست!")
-        return WAITING_FOR_MEDIA
+        # اکانت موجود
+        account_list = "\n".join([f"{i+1}. {acc['account_name']}" for i, acc in enumerate(accounts)])
+        msg = bot.send_message(user_id, f"کدام اکانت؟\n\n{account_list}\n\nشماره رو بنویس:")
+        bot.register_next_step_handler(msg, select_account_step)
 
-    await update.message.reply_text("الان متن پست (کپشن) رو بفرست:")
-    return WAITING_FOR_CAPTION
+    user_data[user_id] = {}
 
-async def receive_caption(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """کپشن پست رو دریافت می‌کنه"""
-    context.user_data['caption'] = update.message.text
-    await update.message.reply_text("الان عکس کاور رو بفرست:")
-    return WAITING_FOR_COVER
+def add_account_step(message):
+    """اضافه کردن اکانت جدید"""
+    user_id = message.chat.id
+    account_name = message.text
 
-async def receive_cover(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """عکس کاور رو دریافت می‌کنه"""
-    if update.message.photo:
-        file_id = update.message.photo[-1].file_id
-        context.user_data['cover_file_id'] = file_id
-    else:
-        await update.message.reply_text("لطفا عکس بفرست!")
-        return WAITING_FOR_COVER
+    account = add_instagram_account(user_id, account_name)
+    user_data[user_id]['account_id'] = account['id']
 
-    await update.message.reply_text("تاریخ و ساعت انتشار رو وارد کن:\n\nمثال: 1403-07-01 15:30")
-    return WAITING_FOR_TIME
+    msg = bot.send_message(user_id, "الان عکس یا ویدیو رو بفرست:")
+    bot.register_next_step_handler(msg, receive_media_step)
 
-async def receive_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """زمان انتشار رو دریافت می‌کنه"""
+def select_account_step(message):
+    """انتخاب اکانت"""
+    user_id = message.chat.id
     try:
-        time_str = update.message.text
-        # تبدیل تاریخ فارسی به میلادی (ساده‌ای برای الان)
-        datetime.fromisoformat(time_str.replace("1403", "2024").replace("1402", "2023"))
-        context.user_data['schedule_time'] = time_str
-    except:
-        await update.message.reply_text("فرمت درست نیست!\n\nمثال: 1403-07-01 15:30")
-        return WAITING_FOR_TIME
+        account_num = int(message.text) - 1
+        accounts = get_user_instagram_accounts(user_id)
+        account = accounts[account_num]
+        user_data[user_id]['account_id'] = account['id']
 
-    # خلاصه‌ای از اطلاعات
-    summary = f"""
+        msg = bot.send_message(user_id, "الان عکس یا ویدیو رو بفرست:")
+        bot.register_next_step_handler(msg, receive_media_step)
+    except:
+        bot.send_message(user_id, "خطا! دوباره سعی کن.")
+
+def receive_media_step(message):
+    """دریافت رسانه"""
+    user_id = message.chat.id
+
+    if message.photo:
+        file_id = message.photo[-1].file_id
+        user_data[user_id]['media_file_id'] = file_id
+    elif message.video:
+        file_id = message.video.file_id
+        user_data[user_id]['media_file_id'] = file_id
+    else:
+        msg = bot.send_message(user_id, "لطفا عکس یا ویدیو بفرست!")
+        bot.register_next_step_handler(msg, receive_media_step)
+        return
+
+    msg = bot.send_message(user_id, "الان متن پست (کپشن) رو بفرست:")
+    bot.register_next_step_handler(msg, receive_caption_step)
+
+def receive_caption_step(message):
+    """دریافت کپشن"""
+    user_id = message.chat.id
+    user_data[user_id]['caption'] = message.text
+
+    msg = bot.send_message(user_id, "تاریخ و ساعت رو بفرست:\n\nمثال: 1403-07-01 15:30")
+    bot.register_next_step_handler(msg, receive_time_step)
+
+def receive_time_step(message):
+    """دریافت زمان"""
+    user_id = message.chat.id
+    try:
+        time_str = message.text
+        datetime.fromisoformat(time_str.replace("1403", "2024").replace("1402", "2023"))
+        user_data[user_id]['schedule_time'] = time_str
+
+        # تایید
+        confirm_text = f"""
 ✅ خلاصه پست:
 
 📝 کپشن:
-{context.user_data['caption']}
+{user_data[user_id]['caption']}
 
-📅 زمان انتشار:
-{context.user_data['schedule_time']}
+📅 زمان:
+{user_data[user_id]['schedule_time']}
 
-آیا تایید می‌کنی؟
-    """
+تایید می‌کنی؟ (بله/خیر)
+        """
+        msg = bot.send_message(user_id, confirm_text)
+        bot.register_next_step_handler(msg, confirm_schedule_step)
+    except:
+        msg = bot.send_message(user_id, "فرمت درست نیست!\n\nمثال: 1403-07-01 15:30")
+        bot.register_next_step_handler(msg, receive_time_step)
 
-    keyboard = [
-        [InlineKeyboardButton("✅ تایید و زمان بندی", callback_data="confirm_schedule")],
-        [InlineKeyboardButton("❌ لغو", callback_data="cancel_schedule")]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+def confirm_schedule_step(message):
+    """تایید و زمان بندی"""
+    user_id = message.chat.id
 
-    await update.message.reply_text(summary, reply_markup=reply_markup)
-    return CONFIRMING
+    if message.text.lower() in ['بله', 'yes']:
+        caption = user_data[user_id].get('caption')
+        schedule_time = user_data[user_id].get('schedule_time')
+        account_id = user_data[user_id].get('account_id')
+        media_file_id = user_data[user_id].get('media_file_id')
 
-async def confirm_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """پست رو تایید و زمان بندی می‌کنه"""
-    query = update.callback_query
-    await query.answer()
+        # ذخیره در دیتابیس
+        post = save_scheduled_post(user_id, account_id, caption, media_file_id, schedule_time)
 
-    if query.data == "cancel_schedule":
-        await query.edit_message_text(text="❌ لغو شد!")
-        return ConversationHandler.END
+        if post:
+            # ارسال به زرنیو
+            success, response = schedule_post(caption, media_file_id, schedule_time)
 
-    user_id = update.effective_user.id
-    caption = context.user_data.get('caption')
-    schedule_time = context.user_data.get('schedule_time')
-    account_id = context.user_data.get('account_id')
-    media_file_id = context.user_data.get('media_file_id')
-
-    # پست رو در دیتابیس ذخیره می‌کنه
-    post = save_scheduled_post(user_id, account_id, caption, media_file_id, schedule_time)
-
-    if post:
-        # پست رو توی زرنیو زمان بندی می‌کنه
-        success, response = schedule_post(caption, media_file_id, schedule_time)
-
-        if success:
-            await query.edit_message_text(
-                text=f"✅ پست با موفقیت زمان بندی شد!\n\nID: {post['id']}"
-            )
+            if success:
+                bot.send_message(user_id, f"✅ پست با موفقیت زمان بندی شد!\n\nID: {post['id']}")
+            else:
+                bot.send_message(user_id, f"⚠️ خطا در ارسال به زرنیو!\n\n{response}")
         else:
-            await query.edit_message_text(
-                text=f"⚠️ خطا در ارسال به زرنیو!\n\n{response}"
-            )
+            bot.send_message(user_id, "❌ خطا در ذخیره پست!")
     else:
-        await query.edit_message_text(text="❌ خطا در ذخیره پست!")
+        bot.send_message(user_id, "❌ لغو شد!")
 
-    return ConversationHandler.END
-
-async def list_posts(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """لیست پست های زمان بندی شده رو نشون می‌ده"""
-    user_id = update.effective_user.id
+@bot.message_handler(commands=['list_posts'])
+def list_posts_cmd(message):
+    """لیست پست های زمان بندی شده"""
+    user_id = message.chat.id
     posts = get_user_scheduled_posts(user_id)
 
     if not posts:
-        await update.callback_query.edit_message_text(text="هیچ پست زمان بندی شده‌ای نیست.")
+        bot.send_message(user_id, "هیچ پست زمان بندی شده‌ای نیست.")
         return
 
     text = "📅 پست های زمان بندی شده:\n\n"
@@ -222,80 +197,40 @@ async def list_posts(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text += f"⏰ {post['schedule_time']}\n"
         text += "─" * 30 + "\n"
 
-    await update.callback_query.edit_message_text(text=text)
+    bot.send_message(user_id, text)
 
-async def cancel_post_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """فرآیند لغو پست رو شروع می‌کنه"""
-    user_id = update.effective_user.id
+@bot.message_handler(commands=['cancel_post'])
+def cancel_post_cmd(message):
+    """لغو پست"""
+    user_id = message.chat.id
     posts = get_user_scheduled_posts(user_id)
 
     if not posts:
-        await update.callback_query.edit_message_text(text="هیچ پست برای لغو نیست.")
-        return ConversationHandler.END
+        bot.send_message(user_id, "هیچ پست برای لغو نیست.")
+        return
 
-    keyboard = []
-    for post in posts:
-        keyboard.append([InlineKeyboardButton(
-            f"🗑️ {post['schedule_time']}",
-            callback_data=f"cancel_post_{post['id']}"
-        )])
+    post_list = "\n".join([f"{i+1}. {p['schedule_time']}" for i, p in enumerate(posts)])
+    msg = bot.send_message(user_id, f"کدام پست رو لغو کنم؟\n\n{post_list}\n\nشماره رو بنویس:")
 
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    await update.callback_query.edit_message_text(
-        text="کدام پست رو لغو کنم؟",
-        reply_markup=reply_markup
-    )
+    user_data[user_id] = {'posts': posts}
+    bot.register_next_step_handler(msg, confirm_cancel_step)
 
-async def confirm_cancel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """پست رو لغو می‌کنه"""
-    query = update.callback_query
-    await query.answer()
+def confirm_cancel_step(message):
+    """تایید لغو"""
+    user_id = message.chat.id
+    try:
+        post_num = int(message.text) - 1
+        posts = user_data[user_id]['posts']
+        post = posts[post_num]
 
-    post_id = query.data.split("_")[2]
+        if cancel_scheduled_post(post['id']):
+            bot.send_message(user_id, "✅ پست با موفقیت لغو شد!")
+        else:
+            bot.send_message(user_id, "❌ خطا در لغو پست!")
+    except:
+        bot.send_message(user_id, "خطا! دوباره سعی کن.")
 
-    if cancel_scheduled_post(post_id):
-        await query.edit_message_text(text="✅ پست با موفقیت لغو شد!")
-    else:
-        await query.edit_message_text(text="❌ خطا در لغو پست!")
-
-def main():
-    """ربات رو شروع می‌کنه"""
-    application = Application.builder().token(TELEGRAM_TOKEN).build()
-
-    # دستورات
-    application.add_handler(CommandHandler("start", start))
-
-    # زمان بندی پست
-    schedule_conv_handler = ConversationHandler(
-        entry_points=[CallbackQueryHandler(button_callback, pattern="^schedule_new$")],
-        states={
-            SELECTING_ACCOUNT: [CallbackQueryHandler(select_account, pattern="^(select_account|add_new_account)")],
-            WAITING_FOR_MEDIA: [
-                MessageHandler(filters.PHOTO | filters.VIDEO, receive_media),
-                MessageHandler(filters.TEXT & ~filters.COMMAND, lambda u, c: receive_media(u, c))
-            ],
-            WAITING_FOR_CAPTION: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_caption)],
-            WAITING_FOR_COVER: [MessageHandler(filters.PHOTO, receive_cover)],
-            WAITING_FOR_TIME: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_time)],
-            CONFIRMING: [CallbackQueryHandler(confirm_schedule, pattern="^(confirm_schedule|cancel_schedule)$")]
-        },
-        fallbacks=[CommandHandler("start", start)]
-    )
-
-    # لغو پست
-    cancel_conv_handler = ConversationHandler(
-        entry_points=[CallbackQueryHandler(button_callback, pattern="^cancel_post$")],
-        states={},
-        fallbacks=[CommandHandler("start", start)]
-    )
-
-    application.add_handler(schedule_conv_handler)
-    application.add_handler(cancel_conv_handler)
-    application.add_handler(CallbackQueryHandler(button_callback))
-    application.add_handler(CallbackQueryHandler(confirm_cancel_post, pattern="^cancel_post_"))
-
-    logger.info("ربات شروع شد...")
-    application.run_polling()
-
+# شروع ربات
 if __name__ == "__main__":
-    main()
+    print("🤖 ربات شروع شد...")
+    bot.infinity_polling()
