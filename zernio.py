@@ -1,6 +1,7 @@
 import os
 import time
-import asyncio
+import subprocess
+import tempfile
 import requests
 
 ZERNIO_API_KEY = os.getenv("ZERNIO_API_KEY")
@@ -48,46 +49,40 @@ def _download_from_telegram(bot, file_id):
         if "file is too big" not in err.lower():
             return None, f"دانلود مشکل داشت: {err[:100]}"
 
-    # روش ۲: pyrogram (MTProto — بدون محدودیت سایز)
+    # روش ۲: pyrogram از طریق subprocess (بدون محدودیت سایز)
     if not TELEGRAM_API_ID or not TELEGRAM_API_HASH:
-        print("[download] pyrogram not configured (API_ID/HASH missing)")
         return None, "فایل بزرگه و تنظیمات دانلود کامل نیست"
 
     try:
-        from pyrogram import Client
-        from io import BytesIO
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".tmp")
+        tmp.close()
 
-        async def _pyro_dl():
-            app = Client(
-                "dl_bot",
-                api_id=int(TELEGRAM_API_ID),
-                api_hash=TELEGRAM_API_HASH,
-                bot_token=TELEGRAM_TOKEN,
-                in_memory=True,
-                no_updates=True,
-            )
-            async with app:
-                buf = BytesIO()
-                await app.download_media(file_id, file_name=buf)
-                return buf.getvalue()
+        result = subprocess.run(
+            ["python3", "downloader.py", TELEGRAM_API_ID, TELEGRAM_API_HASH,
+             TELEGRAM_TOKEN, file_id, tmp.name],
+            capture_output=True, text=True, timeout=180,
+        )
 
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        try:
-            file_bytes = loop.run_until_complete(_pyro_dl())
-        finally:
-            loop.close()
-            asyncio.set_event_loop(None)
+        print(f"[download] subprocess: exit={result.returncode} stdout={result.stdout[:100]} stderr={result.stderr[:200]}")
 
-        if file_bytes and len(file_bytes) > 0:
-            print(f"[download] pyrogram OK: {len(file_bytes)//1024}KB")
-            return file_bytes, ""
-        else:
+        if result.returncode == 0 and os.path.exists(tmp.name):
+            with open(tmp.name, "rb") as f:
+                file_bytes = f.read()
+            os.unlink(tmp.name)
+            if file_bytes and len(file_bytes) > 0:
+                print(f"[download] pyrogram OK: {len(file_bytes)//1024}KB")
+                return file_bytes, ""
             return None, "فایل خالی بود"
+        else:
+            os.unlink(tmp.name) if os.path.exists(tmp.name) else None
+            err = result.stderr[:150] if result.stderr else "خطای نامشخص"
+            return None, f"دانلود فایل بزرگ: {err}"
 
+    except subprocess.TimeoutExpired:
+        return None, "تایم‌اوت دانلود (فایل خیلی بزرگه؟)"
     except Exception as e:
-        print(f"[download] pyrogram failed: {e}")
-        return None, f"دانلود فایل بزرگ مشکل داشت: {str(e)[:100]}"
+        print(f"[download] subprocess error: {e}")
+        return None, f"خطای دانلود: {str(e)[:100]}"
 
 
 def upload_media(bot, file_id, media_type="image"):
