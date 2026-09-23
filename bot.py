@@ -1,11 +1,5 @@
 import os
 import telebot
-from datetime import datetime
-from database import (
-    get_or_create_user, get_user_instagram_accounts, add_instagram_account,
-    save_scheduled_post, get_user_scheduled_posts, cancel_scheduled_post
-)
-from zernio import schedule_post
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -13,14 +7,13 @@ load_dotenv()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 
-# ذخیره اطلاعات کاربر
-user_data = {}
+# ذخیره داده‌ها در حافظه (موقتی)
+posts_data = {}
 
 @bot.message_handler(commands=['start'])
 def start(message):
     """دستور /start"""
     user_id = message.chat.id
-    user = get_or_create_user(user_id, message.from_user.username)
 
     welcome_text = f"""
 سلام {message.from_user.first_name}! 👋
@@ -64,54 +57,36 @@ def help_cmd(message):
 def schedule_post_cmd(message):
     """شروع فرآیند زمان بندی"""
     user_id = message.chat.id
-    accounts = get_user_instagram_accounts(user_id)
 
-    if not accounts:
-        msg = bot.send_message(user_id, "ابتدا نام اکانت اینستاگرام‌تو بفرست:")
-        bot.register_next_step_handler(msg, add_account_step)
-    else:
-        # اکانت موجود
-        account_list = "\n".join([f"{i+1}. {acc['account_name']}" for i, acc in enumerate(accounts)])
-        msg = bot.send_message(user_id, f"کدام اکانت؟\n\n{account_list}\n\nشماره رو بنویس:")
-        bot.register_next_step_handler(msg, select_account_step)
+    msg = bot.send_message(user_id, "نام اکانت اینستاگرام رو بفرست:")
+    bot.register_next_step_handler(msg, add_account_step)
 
-    user_data[user_id] = {}
+    if user_id not in posts_data:
+        posts_data[user_id] = {'posts': []}
 
 def add_account_step(message):
     """اضافه کردن اکانت جدید"""
     user_id = message.chat.id
     account_name = message.text
 
-    account = add_instagram_account(user_id, account_name)
-    user_data[user_id]['account_id'] = account['id']
+    if user_id not in posts_data:
+        posts_data[user_id] = {'posts': [], 'account': account_name}
+    else:
+        posts_data[user_id]['account'] = account_name
 
     msg = bot.send_message(user_id, "الان عکس یا ویدیو رو بفرست:")
     bot.register_next_step_handler(msg, receive_media_step)
-
-def select_account_step(message):
-    """انتخاب اکانت"""
-    user_id = message.chat.id
-    try:
-        account_num = int(message.text) - 1
-        accounts = get_user_instagram_accounts(user_id)
-        account = accounts[account_num]
-        user_data[user_id]['account_id'] = account['id']
-
-        msg = bot.send_message(user_id, "الان عکس یا ویدیو رو بفرست:")
-        bot.register_next_step_handler(msg, receive_media_step)
-    except:
-        bot.send_message(user_id, "خطا! دوباره سعی کن.")
 
 def receive_media_step(message):
     """دریافت رسانه"""
     user_id = message.chat.id
 
     if message.photo:
-        file_id = message.photo[-1].file_id
-        user_data[user_id]['media_file_id'] = file_id
+        file_info = bot.get_file(message.photo[-1].file_id)
+        posts_data[user_id]['media'] = file_info.file_id
     elif message.video:
-        file_id = message.video.file_id
-        user_data[user_id]['media_file_id'] = file_id
+        file_info = bot.get_file(message.video.file_id)
+        posts_data[user_id]['media'] = file_info.file_id
     else:
         msg = bot.send_message(user_id, "لطفا عکس یا ویدیو بفرست!")
         bot.register_next_step_handler(msg, receive_media_step)
@@ -123,7 +98,7 @@ def receive_media_step(message):
 def receive_caption_step(message):
     """دریافت کپشن"""
     user_id = message.chat.id
-    user_data[user_id]['caption'] = message.text
+    posts_data[user_id]['caption'] = message.text
 
     msg = bot.send_message(user_id, "تاریخ و ساعت رو بفرست:\n\nمثال: 1403-07-01 15:30")
     bot.register_next_step_handler(msg, receive_time_step)
@@ -131,52 +106,48 @@ def receive_caption_step(message):
 def receive_time_step(message):
     """دریافت زمان"""
     user_id = message.chat.id
-    try:
-        time_str = message.text
-        datetime.fromisoformat(time_str.replace("1403", "2024").replace("1402", "2023"))
-        user_data[user_id]['schedule_time'] = time_str
+    time_str = message.text
 
-        # تایید
-        confirm_text = f"""
+    posts_data[user_id]['schedule_time'] = time_str
+
+    # تایید
+    confirm_text = f"""
 ✅ خلاصه پست:
 
 📝 کپشن:
-{user_data[user_id]['caption']}
+{posts_data[user_id]['caption']}
 
 📅 زمان:
-{user_data[user_id]['schedule_time']}
+{posts_data[user_id]['schedule_time']}
+
+📱 اکانت:
+{posts_data[user_id]['account']}
 
 تایید می‌کنی؟ (بله/خیر)
-        """
-        msg = bot.send_message(user_id, confirm_text)
-        bot.register_next_step_handler(msg, confirm_schedule_step)
-    except:
-        msg = bot.send_message(user_id, "فرمت درست نیست!\n\nمثال: 1403-07-01 15:30")
-        bot.register_next_step_handler(msg, receive_time_step)
+    """
+    msg = bot.send_message(user_id, confirm_text)
+    bot.register_next_step_handler(msg, confirm_schedule_step)
 
 def confirm_schedule_step(message):
     """تایید و زمان بندی"""
     user_id = message.chat.id
 
-    if message.text.lower() in ['بله', 'yes']:
-        caption = user_data[user_id].get('caption')
-        schedule_time = user_data[user_id].get('schedule_time')
-        account_id = user_data[user_id].get('account_id')
-        media_file_id = user_data[user_id].get('media_file_id')
+    if message.text.lower() in ['بله', 'yes', 'yes ']:
+        post_id = len(posts_data[user_id]['posts']) + 1
+        posts_data[user_id]['posts'].append({
+            'id': post_id,
+            'caption': posts_data[user_id]['caption'],
+            'time': posts_data[user_id]['schedule_time'],
+            'account': posts_data[user_id]['account'],
+            'status': 'pending'
+        })
 
-        # ذخیره در دیتابیس
-        post = save_scheduled_post(user_id, account_id, caption, media_file_id, schedule_time)
+        bot.send_message(user_id, f"""✅ پست با موفقیت زمان بندی شد!
 
-        if post:
-            # ارسال به زرنیو
-            success, response = schedule_post(caption, media_file_id, schedule_time)
-
-            if success:
-                bot.send_message(user_id, f"✅ پست با موفقیت زمان بندی شد!\n\nID: {post['id']}")
-            else:
-                bot.send_message(user_id, f"⚠️ خطا در ارسال به زرنیو!\n\n{response}")
-        else:
-            bot.send_message(user_id, "❌ خطا در ذخیره پست!")
+🆔 شناسه: {post_id}
+📱 اکانت: {posts_data[user_id]['account']}
+⏰ زمان: {posts_data[user_id]['schedule_time']}
+        """)
     else:
         bot.send_message(user_id, "❌ لغو شد!")
 
@@ -184,18 +155,19 @@ def confirm_schedule_step(message):
 def list_posts_cmd(message):
     """لیست پست های زمان بندی شده"""
     user_id = message.chat.id
-    posts = get_user_scheduled_posts(user_id)
 
-    if not posts:
+    if user_id not in posts_data or not posts_data[user_id]['posts']:
         bot.send_message(user_id, "هیچ پست زمان بندی شده‌ای نیست.")
         return
 
     text = "📅 پست های زمان بندی شده:\n\n"
-    for post in posts:
-        text += f"🆔 {post['id']}\n"
-        text += f"📝 {post['caption'][:50]}...\n"
-        text += f"⏰ {post['schedule_time']}\n"
-        text += "─" * 30 + "\n"
+    for post in posts_data[user_id]['posts']:
+        if post['status'] == 'pending':
+            text += f"🆔 {post['id']}\n"
+            text += f"📝 {post['caption'][:50]}...\n"
+            text += f"⏰ {post['time']}\n"
+            text += f"📱 {post['account']}\n"
+            text += "─" * 30 + "\n"
 
     bot.send_message(user_id, text)
 
@@ -203,32 +175,31 @@ def list_posts_cmd(message):
 def cancel_post_cmd(message):
     """لغو پست"""
     user_id = message.chat.id
-    posts = get_user_scheduled_posts(user_id)
 
-    if not posts:
+    if user_id not in posts_data or not posts_data[user_id]['posts']:
         bot.send_message(user_id, "هیچ پست برای لغو نیست.")
         return
 
-    post_list = "\n".join([f"{i+1}. {p['schedule_time']}" for i, p in enumerate(posts)])
-    msg = bot.send_message(user_id, f"کدام پست رو لغو کنم؟\n\n{post_list}\n\nشماره رو بنویس:")
+    post_list = "\n".join([f"{p['id']}. {p['schedule_time']}" for p in posts_data[user_id]['posts'] if p['status'] == 'pending'])
+    msg = bot.send_message(user_id, f"کدام پست رو لغو کنم؟\n\n{post_list}\n\nشناسه رو بنویس:")
 
-    user_data[user_id] = {'posts': posts}
     bot.register_next_step_handler(msg, confirm_cancel_step)
 
 def confirm_cancel_step(message):
     """تایید لغو"""
     user_id = message.chat.id
     try:
-        post_num = int(message.text) - 1
-        posts = user_data[user_id]['posts']
-        post = posts[post_num]
+        post_id = int(message.text)
 
-        if cancel_scheduled_post(post['id']):
-            bot.send_message(user_id, "✅ پست با موفقیت لغو شد!")
-        else:
-            bot.send_message(user_id, "❌ خطا در لغو پست!")
+        for post in posts_data[user_id]['posts']:
+            if post['id'] == post_id:
+                post['status'] = 'cancelled'
+                bot.send_message(user_id, "✅ پست با موفقیت لغو شد!")
+                return
+
+        bot.send_message(user_id, "❌ پستی با این شناسه نیست!")
     except:
-        bot.send_message(user_id, "خطا! دوباره سعی کن.")
+        bot.send_message(user_id, "خطا! شناسه رو بنویس.")
 
 # شروع ربات
 if __name__ == "__main__":
