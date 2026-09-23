@@ -4,7 +4,7 @@ from telebot import types
 from datetime import datetime, timedelta, timezone, tzinfo
 from dotenv import load_dotenv
 from database import save_post, get_user_posts, cancel_post
-from zernio import schedule_post_on_zernio, get_telegram_file_url, get_zernio_accounts
+from zernio import schedule_post_on_zernio, upload_media, get_zernio_accounts
 
 load_dotenv()
 
@@ -12,6 +12,8 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 
 user_data = {}
+
+ALLOWED_USERS = [int(x) for x in os.getenv("ALLOWED_USERS", "").split(",") if x.strip()]
 
 TEHRAN_OFFSET = timedelta(hours=3, minutes=30)
 
@@ -21,10 +23,21 @@ def tehran_now():
 FARSI_DAYS = {0: 'دوشنبه', 1: 'سه‌شنبه', 2: 'چهارشنبه',
               3: 'پنج‌شنبه', 4: 'جمعه', 5: 'شنبه', 6: 'یکشنبه'}
 
+
+def check_access(message):
+    """بررسی دسترسی کاربر"""
+    if ALLOWED_USERS and message.chat.id not in ALLOWED_USERS:
+        bot.send_message(message.chat.id, "⛔ شما دسترسی به این ربات ندارید.")
+        return False
+    return True
+
+
 # ─── دستورات ───
 
 @bot.message_handler(commands=['start'])
 def cmd_start(message):
+    if not check_access(message):
+        return
     bot.send_message(message.chat.id, f"""سلام {message.from_user.first_name}! 👋
 
 من ربات زمان‌بندی پست اینستاگرام هستم.
@@ -48,12 +61,14 @@ def cmd_help(message):
 5️⃣ تایید کن!
 
 ❓ اکانت جدید اضافه کردی؟
-→ فقط اکانت رو توی داشبورد زرنیو (zernio.com) متصل کن
+→ اکانت رو توی پنل مدیریت متصل کن
 → ربات خودش اکانت جدید رو نشون می‌ده!""")
 
 
 @bot.message_handler(commands=['schedule_post'])
 def cmd_schedule(message):
+    if not check_access(message):
+        return
     user_data[message.chat.id] = {}
     ask_for_media(message.chat.id)
 
@@ -68,6 +83,8 @@ def ask_for_media(user_id):
 @bot.message_handler(content_types=['photo', 'video', 'document'])
 def direct_media(message):
     """وقتی کاربر مستقیم عکس/ویدیو می‌فرسته (یا فوروارد می‌کنه)"""
+    if not check_access(message):
+        return
     user_id = message.chat.id
     user_data[user_id] = {}
     step_media(message)
@@ -130,7 +147,7 @@ def show_account_picker(user_id):
     accounts = get_zernio_accounts()
 
     if not accounts:
-        bot.send_message(user_id, "❌ هیچ اکانتی به زرنیو متصل نیست!\n\nبرو zernio.com و اکانت اینستاگرامت رو وصل کن.")
+        bot.send_message(user_id, "❌ هیچ اکانت اینستاگرامی متصل نیست!\n\nاول اکانت رو از پنل مدیریت وصل کن.")
         return
 
     markup = types.InlineKeyboardMarkup()
@@ -162,7 +179,7 @@ def cb_account(call):
         bot.register_next_step_handler(msg, step_caption)
     except Exception as e:
         print(f"[ERROR] cb_account: {e}")
-        bot.send_message(call.message.chat.id, f"❌ خطا: {e}")
+        bot.send_message(call.message.chat.id, "❌ خطایی رخ داد! دوباره تلاش کن.")
 
 
 def step_caption(message):
@@ -211,7 +228,7 @@ def cb_day(call):
         show_time_picker(user_id, selected_date)
     except Exception as e:
         print(f"[ERROR] cb_day: {e}")
-        bot.send_message(call.message.chat.id, f"❌ خطا: {e}")
+        bot.send_message(call.message.chat.id, "❌ خطایی رخ داد! دوباره تلاش کن.")
 
 
 def show_time_picker(user_id, selected_date):
@@ -282,7 +299,7 @@ def cb_time(call):
         bot.send_message(user_id, confirm_text, reply_markup=markup)
     except Exception as e:
         print(f"[ERROR] cb_time: {e}")
-        bot.send_message(call.message.chat.id, f"❌ خطا: {e}")
+        bot.send_message(call.message.chat.id, "❌ خطایی رخ داد! دوباره تلاش کن.")
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "confirm_yes")
@@ -292,7 +309,7 @@ def cb_confirm(call):
         data = user_data.get(user_id, {})
 
         bot.delete_message(user_id, call.message.message_id)
-        bot.send_message(user_id, "⏳ در حال ارسال به زرنیو...")
+        bot.send_message(user_id, "⏳ در حال زمان‌بندی...")
 
         caption = data.get('caption', '')
         schedule_display = data.get('schedule_display', '')
@@ -305,10 +322,14 @@ def cb_confirm(call):
         # ذخیره در دیتابیس
         post = save_post(user_id, account_name, caption, schedule_display)
 
-        # URL فایل
-        media_url = get_telegram_file_url(bot, file_id) if file_id else ""
+        # آپلود فایل
+        media_url = upload_media(bot, file_id, media_type) if file_id else ""
 
-        # ارسال به Zernio
+        if not media_url:
+            bot.send_message(user_id, "❌ مشکل در آپلود فایل! دوباره تلاش کن.")
+            return
+
+        # ارسال برای زمان‌بندی
         success, response = schedule_post_on_zernio(caption, media_url, schedule_iso, account_id, media_type)
 
         if success:
@@ -319,17 +340,14 @@ def cb_confirm(call):
 📱 {account_name}
 📅 {schedule_display}""")
         else:
-            bot.send_message(user_id, f"""⚠️ مشکل در ارسال به زرنیو:
-
-{response}
-
-پست در دیتابیس ذخیره شد.""")
+            print(f"[ERROR] schedule failed: {response}")
+            bot.send_message(user_id, "⚠️ مشکل در زمان‌بندی پست! لطفا دوباره تلاش کن.")
 
     except Exception as e:
         print(f"[ERROR] cb_confirm: {e}")
         import traceback
         traceback.print_exc()
-        bot.send_message(call.message.chat.id, f"❌ خطا: {e}")
+        bot.send_message(call.message.chat.id, "❌ خطایی رخ داد! دوباره تلاش کن.")
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "confirm_no")
