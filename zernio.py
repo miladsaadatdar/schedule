@@ -3,13 +3,9 @@ import requests
 from datetime import datetime
 
 ZERNIO_API_KEY = os.getenv("ZERNIO_API_KEY")
-ZERNIO_PAGE_ID = os.getenv("ZERNIO_PAGE_ID")
 
-def schedule_post(caption, media_url, schedule_time):
-    """
-    پست رو توی زرنیو زمان بندی می‌کنه
-    schedule_time: ISO format (2024-09-22T15:30:00)
-    """
+def schedule_post_on_zernio(caption, media_url, schedule_time, page_id):
+    """پست رو روی زرنیو زمان بندی می‌کنه"""
     try:
         headers = {
             "Authorization": f"Bearer {ZERNIO_API_KEY}",
@@ -20,7 +16,7 @@ def schedule_post(caption, media_url, schedule_time):
             "caption": caption,
             "media_url": media_url,
             "schedule_time": schedule_time,
-            "page_id": ZERNIO_PAGE_ID
+            "page_id": page_id
         }
 
         response = requests.post(
@@ -30,16 +26,17 @@ def schedule_post(caption, media_url, schedule_time):
             timeout=10
         )
 
-        if response.status_code == 200 or response.status_code == 201:
-            return True, response.json()
+        if response.status_code in [200, 201]:
+            result = response.json()
+            return True, result.get('id')
         else:
             return False, response.text
 
     except Exception as e:
         return False, str(e)
 
-def cancel_post(zernio_post_id):
-    """پست رو توی زرنیو لغو می‌کنه"""
+def cancel_post_on_zernio(zernio_post_id):
+    """پست رو از زرنیو حذف می‌کنه"""
     try:
         headers = {
             "Authorization": f"Bearer {ZERNIO_API_KEY}",
@@ -52,10 +49,7 @@ def cancel_post(zernio_post_id):
             timeout=10
         )
 
-        if response.status_code == 200 or response.status_code == 204:
-            return True
-        else:
-            return False
+        return response.status_code in [200, 204]
 
     except Exception as e:
         return False

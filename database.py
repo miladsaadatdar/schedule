@@ -1,128 +1,97 @@
 import os
-from supabase import create_client, Client
+import requests
 from datetime import datetime
 
-SUPABASE_URL = os.getenv("SUPABASE_URL")
+SUPABASE_URL = os.getenv("SUPABASE_URL", "https://vuxuphkjrotimldpvgay.supabase.co")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
-
-def init_database():
-    """اول اجرا - جداول رو می‌سازه"""
+def save_post(user_id, account, caption, schedule_time):
+    """پست رو در دیتابیس ذخیره می‌کنه"""
     try:
-        # جدول کاربران
-        supabase.table("users").select("*", count="exact").execute()
-    except:
-        print("Creating users table...")
-        supabase.rpc("create_users_table").execute()
+        headers = {
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+            "Content-Type": "application/json"
+        }
 
-    try:
-        # جدول اکانت های اینستاگرام
-        supabase.table("instagram_accounts").select("*", count="exact").execute()
-    except:
-        print("Creating instagram_accounts table...")
-        supabase.rpc("create_instagram_accounts_table").execute()
-
-    try:
-        # جدول پست های زمان بندی شده
-        supabase.table("scheduled_posts").select("*", count="exact").execute()
-    except:
-        print("Creating scheduled_posts table...")
-        supabase.rpc("create_scheduled_posts_table").execute()
-
-def get_or_create_user(user_id, username):
-    """کاربر رو گیر می‌ده یا می‌سازه"""
-    try:
-        result = supabase.table("users").select("*").eq("telegram_id", user_id).execute()
-        if result.data:
-            return result.data[0]
-
-        # نیا کاربر
-        data = supabase.table("users").insert({
-            "telegram_id": user_id,
-            "username": username,
-            "created_at": datetime.now().isoformat()
-        }).execute()
-        return data.data[0] if data.data else None
-    except Exception as e:
-        print(f"Error in get_or_create_user: {e}")
-        return None
-
-def get_user_instagram_accounts(user_id):
-    """اکانت های اینستاگرام کاربر رو می‌گیره"""
-    try:
-        result = supabase.table("instagram_accounts").select("*").eq("user_id", user_id).execute()
-        return result.data
-    except Exception as e:
-        print(f"Error: {e}")
-        return []
-
-def add_instagram_account(user_id, account_name):
-    """اکانت اینستاگرام جدید اضافه می‌کنه"""
-    try:
-        data = supabase.table("instagram_accounts").insert({
+        data = {
             "user_id": user_id,
-            "account_name": account_name,
-            "created_at": datetime.now().isoformat()
-        }).execute()
-        return data.data[0] if data.data else None
-    except Exception as e:
-        print(f"Error: {e}")
-        return None
-
-def save_scheduled_post(user_id, account_id, caption, media_url, schedule_time):
-    """پست زمان بندی شده رو ذخیره می‌کنه"""
-    try:
-        data = supabase.table("scheduled_posts").insert({
-            "user_id": user_id,
-            "instagram_account_id": account_id,
+            "account": account,
             "caption": caption,
-            "media_url": media_url,
             "schedule_time": schedule_time,
             "status": "pending",
             "created_at": datetime.now().isoformat()
-        }).execute()
-        return data.data[0] if data.data else None
+        }
+
+        response = requests.post(
+            f"{SUPABASE_URL}/rest/v1/scheduled_posts",
+            json=data,
+            headers=headers
+        )
+
+        if response.status_code in [200, 201]:
+            return response.json()[0] if response.json() else None
+        return None
     except Exception as e:
-        print(f"Error: {e}")
+        print(f"خطا در ذخیره: {e}")
         return None
 
-def get_user_scheduled_posts(user_id):
-    """پست های زمان بندی شده کاربر رو می‌گیره"""
+def get_user_posts(user_id):
+    """پست های کاربر رو می‌گیره"""
     try:
-        result = supabase.table("scheduled_posts").select("*").eq("user_id", user_id).eq("status", "pending").execute()
-        return result.data
+        headers = {
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}"
+        }
+
+        response = requests.get(
+            f"{SUPABASE_URL}/rest/v1/scheduled_posts?user_id=eq.{user_id}&status=eq.pending",
+            headers=headers
+        )
+
+        if response.status_code == 200:
+            return response.json()
+        return []
     except Exception as e:
-        print(f"Error: {e}")
+        print(f"خطا: {e}")
         return []
 
-def cancel_scheduled_post(post_id):
+def cancel_post(post_id):
     """پست رو لغو می‌کنه"""
     try:
-        data = supabase.table("scheduled_posts").update({
-            "status": "cancelled"
-        }).eq("id", post_id).execute()
-        return True
+        headers = {
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+            "Content-Type": "application/json"
+        }
+
+        response = requests.patch(
+            f"{SUPABASE_URL}/rest/v1/scheduled_posts?id=eq.{post_id}",
+            json={"status": "cancelled"},
+            headers=headers
+        )
+
+        return response.status_code in [200, 204]
     except Exception as e:
-        print(f"Error: {e}")
+        print(f"خطا: {e}")
         return False
 
-def get_pending_posts():
-    """تمام پست های در انتظار برای زمان بندی رو می‌گیره"""
-    try:
-        result = supabase.table("scheduled_posts").select("*").eq("status", "pending").execute()
-        return result.data
-    except Exception as e:
-        print(f"Error: {e}")
-        return []
-
 def update_post_status(post_id, status):
-    """وضعیت پست رو آپدیت می‌کنه"""
+    """وضعیت پست رو تغییر می‌ده"""
     try:
-        data = supabase.table("scheduled_posts").update({
-            "status": status
-        }).eq("id", post_id).execute()
-        return True
+        headers = {
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+            "Content-Type": "application/json"
+        }
+
+        response = requests.patch(
+            f"{SUPABASE_URL}/rest/v1/scheduled_posts?id=eq.{post_id}",
+            json={"status": status},
+            headers=headers
+        )
+
+        return response.status_code in [200, 204]
     except Exception as e:
-        print(f"Error: {e}")
+        print(f"خطا: {e}")
         return False
