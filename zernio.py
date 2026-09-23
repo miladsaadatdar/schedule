@@ -11,11 +11,8 @@ SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 TELEGRAM_API_ID = os.getenv("TELEGRAM_API_ID")
 TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH")
 
-print(f"[STARTUP] ZERNIO_API_KEY={'SET' if ZERNIO_API_KEY else 'MISSING!'}")
-print(f"[STARTUP] SUPABASE_URL={SUPABASE_URL or 'MISSING!'}")
-print(f"[STARTUP] SUPABASE_KEY={'SET' if SUPABASE_KEY else 'MISSING!'}")
-print(f"[STARTUP] TELEGRAM_API_ID={'SET' if TELEGRAM_API_ID else 'MISSING!'}")
-print(f"[STARTUP] TELEGRAM_API_HASH={'SET' if TELEGRAM_API_HASH else 'MISSING!'}")
+BOT_VERSION = "v3"
+print(f"[STARTUP {BOT_VERSION}] SUPABASE={'OK' if SUPABASE_URL else 'NO'} API_ID={'OK' if TELEGRAM_API_ID else 'NO'}")
 
 
 def get_zernio_accounts():
@@ -34,94 +31,84 @@ def get_zernio_accounts():
 
 
 def _download_from_telegram(bot, file_id):
-    """دانلود فایل از تلگرام — اول روش استاندارد (زیر 20MB)، بعد pyrogram (بدون محدودیت)"""
-
-    # روش ۱: استاندارد
+    # روش ۱: استاندارد (زیر 20MB)
     try:
         file_info = bot.get_file(file_id)
         file_bytes = bot.download_file(file_info.file_path)
         if file_bytes and len(file_bytes) > 0:
-            print(f"[download] standard OK: {len(file_bytes)//1024}KB")
+            print(f"[dl] standard OK: {len(file_bytes)//1024}KB")
             return file_bytes, ""
     except Exception as e:
         err = str(e)
-        print(f"[download] standard failed: {err}")
+        print(f"[dl] standard failed: {err}")
         if "file is too big" not in err.lower():
-            return None, f"دانلود مشکل داشت: {err[:100]}"
+            return None, err[:100]
 
-    # روش ۲: pyrogram از طریق subprocess (بدون محدودیت سایز)
+    # روش ۲: subprocess + pyrogram
     if not TELEGRAM_API_ID or not TELEGRAM_API_HASH:
-        return None, "فایل بزرگه و تنظیمات دانلود کامل نیست"
+        return None, "TELEGRAM_API_ID یا TELEGRAM_API_HASH تنظیم نشده"
 
     try:
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".tmp")
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".bin")
         tmp.close()
+        print(f"[dl] trying subprocess pyrogram...")
 
         result = subprocess.run(
-            ["python3", "downloader.py", TELEGRAM_API_ID, TELEGRAM_API_HASH,
-             TELEGRAM_TOKEN, file_id, tmp.name],
-            capture_output=True, text=True, timeout=180,
+            ["python3", os.path.join(os.path.dirname(__file__), "downloader.py"),
+             TELEGRAM_API_ID, TELEGRAM_API_HASH, TELEGRAM_TOKEN, file_id, tmp.name],
+            capture_output=True, text=True, timeout=300,
         )
+        print(f"[dl] exit={result.returncode} out={result.stdout.strip()} err={result.stderr.strip()[:200]}")
 
-        print(f"[download] subprocess: exit={result.returncode} stdout={result.stdout[:100]} stderr={result.stderr[:200]}")
-
-        if result.returncode == 0 and os.path.exists(tmp.name):
+        if result.returncode == 0 and os.path.getsize(tmp.name) > 0:
             with open(tmp.name, "rb") as f:
-                file_bytes = f.read()
+                data = f.read()
             os.unlink(tmp.name)
-            if file_bytes and len(file_bytes) > 0:
-                print(f"[download] pyrogram OK: {len(file_bytes)//1024}KB")
-                return file_bytes, ""
-            return None, "فایل خالی بود"
-        else:
-            os.unlink(tmp.name) if os.path.exists(tmp.name) else None
-            err = result.stderr[:150] if result.stderr else "خطای نامشخص"
-            return None, f"دانلود فایل بزرگ: {err}"
+            print(f"[dl] pyrogram OK: {len(data)//1024}KB")
+            return data, ""
+
+        try:
+            os.unlink(tmp.name)
+        except:
+            pass
+        return None, result.stderr.strip()[:150] or "دانلود ناموفق"
 
     except subprocess.TimeoutExpired:
-        return None, "تایم‌اوت دانلود (فایل خیلی بزرگه؟)"
+        return None, "تایم‌اوت دانلود"
     except Exception as e:
-        print(f"[download] subprocess error: {e}")
-        return None, f"خطای دانلود: {str(e)[:100]}"
+        return None, str(e)[:100]
 
 
 def upload_media(bot, file_id, media_type="image"):
-    """Returns (url, error)."""
     ext = "mp4" if media_type == "video" else "jpg"
-    content_type = "video/mp4" if media_type == "video" else "image/jpeg"
+    ct = "video/mp4" if media_type == "video" else "image/jpeg"
 
     if not SUPABASE_URL or not SUPABASE_KEY:
-        return "", "تنظیمات سرور ناقصه"
+        return "", "SUPABASE تنظیم نشده"
 
-    file_bytes, error = _download_from_telegram(bot, file_id)
-    if not file_bytes:
-        return "", error or "فایل دانلود نشد"
+    data, err = _download_from_telegram(bot, file_id)
+    if not data:
+        return "", err or "دانلود نشد"
 
-    filename = f"{int(time.time())}_{file_id[:10]}.{ext}"
-
+    name = f"{int(time.time())}_{file_id[:10]}.{ext}"
     try:
         resp = requests.post(
-            f"{SUPABASE_URL}/storage/v1/object/media/{filename}",
+            f"{SUPABASE_URL}/storage/v1/object/media/{name}",
             headers={
                 "apikey": SUPABASE_KEY,
                 "Authorization": f"Bearer {SUPABASE_KEY}",
-                "Content-Type": content_type,
+                "Content-Type": ct,
                 "x-upsert": "true",
             },
-            data=file_bytes,
+            data=data,
             timeout=180,
         )
-        print(f"[upload] supabase: {resp.status_code} {resp.text[:200]}")
-
+        print(f"[upload] {resp.status_code} {resp.text[:100]}")
         if resp.status_code in (200, 201):
-            public_url = f"{SUPABASE_URL}/storage/v1/object/public/media/{filename}"
-            return public_url, ""
-        else:
-            return "", f"آپلود: {resp.status_code}"
-    except requests.exceptions.Timeout:
-        return "", "تایم‌اوت آپلود"
+            return f"{SUPABASE_URL}/storage/v1/object/public/media/{name}", ""
+        return "", f"آپلود: HTTP {resp.status_code}"
     except Exception as e:
-        return "", f"خطا: {e}"
+        return "", str(e)[:100]
 
 
 def schedule_post_on_zernio(caption, media_url, schedule_time_iso, account_id, media_type="image"):
@@ -130,10 +117,8 @@ def schedule_post_on_zernio(caption, media_url, schedule_time_iso, account_id, m
             "platforms": [{"platform": "instagram", "accountId": account_id}],
             "content": caption,
         }
-
         if media_url:
             payload["mediaItems"] = [{"type": media_type, "url": media_url}]
-
         if schedule_time_iso:
             payload["scheduledFor"] = schedule_time_iso
             payload["timezone"] = "Asia/Tehran"
@@ -149,10 +134,7 @@ def schedule_post_on_zernio(caption, media_url, schedule_time_iso, account_id, m
             json=payload,
             timeout=30,
         )
-
-        print(f"[schedule] status={resp.status_code} body={resp.text[:300]}")
+        print(f"[schedule] {resp.status_code} {resp.text[:300]}")
         return resp.ok, resp.text[:200]
-
     except Exception as e:
-        print(f"[schedule] error: {e}")
         return False, str(e)

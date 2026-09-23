@@ -54,8 +54,8 @@ def cmd_start(message):
 def cmd_status(message):
     if not check_access(message):
         return
-    from zernio import SUPABASE_URL, SUPABASE_KEY, ZERNIO_API_KEY, TELEGRAM_API_ID, TELEGRAM_API_HASH
-    lines = []
+    from zernio import SUPABASE_URL, SUPABASE_KEY, ZERNIO_API_KEY, TELEGRAM_API_ID, TELEGRAM_API_HASH, BOT_VERSION
+    lines = [f"نسخه: {BOT_VERSION}"]
     lines.append(f"SUPABASE_URL: {'✅' if SUPABASE_URL else '❌'}")
     lines.append(f"SUPABASE_KEY: {'✅' if (SUPABASE_KEY and SUPABASE_KEY.startswith('eyJ')) else '❌'}")
     lines.append(f"ZERNIO_API_KEY: {'✅' if ZERNIO_API_KEY else '❌'}")
@@ -66,7 +66,7 @@ def cmd_status(message):
         from pyrogram import Client
         lines.append(f"pyrogram: ✅")
     except:
-        lines.append(f"pyrogram: ❌ نصب نشده!")
+        lines.append(f"pyrogram: ❌")
     bot.send_message(message.chat.id, "🔧 وضعیت:\n\n" + "\n".join(lines))
 
 
