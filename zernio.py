@@ -11,7 +11,7 @@ SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 TELEGRAM_API_ID = os.getenv("TELEGRAM_API_ID")
 TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH")
 
-BOT_VERSION = "v7"
+BOT_VERSION = "v8"
 print(f"[STARTUP {BOT_VERSION}] SUPABASE={'OK' if SUPABASE_URL else 'NO'} API_ID={'OK' if TELEGRAM_API_ID else 'NO'}")
 
 
@@ -31,7 +31,6 @@ def get_zernio_accounts():
 
 
 def _download_from_telegram(bot, file_id):
-    # روش ۱: استاندارد (زیر 20MB)
     try:
         file_info = bot.get_file(file_id)
         file_bytes = bot.download_file(file_info.file_path)
@@ -44,7 +43,6 @@ def _download_from_telegram(bot, file_id):
         if "file is too big" not in err.lower():
             return None, err[:100]
 
-    # روش ۲: subprocess + pyrogram
     if not TELEGRAM_API_ID or not TELEGRAM_API_HASH:
         return None, "TELEGRAM_API_ID یا TELEGRAM_API_HASH تنظیم نشده"
 
@@ -111,20 +109,37 @@ def upload_media(bot, file_id, media_type="image"):
         return "", str(e)[:100]
 
 
-def schedule_post_on_zernio(caption, media_url, schedule_time_iso, account_id, media_type="image"):
+def schedule_post_on_zernio(caption, media_items, schedule_time_iso, account_id,
+                            post_type="feed", cover_url=None):
     try:
+        platform_entry = {"platform": "instagram", "accountId": account_id}
+
+        psd = {}
+        if post_type in ("reel", "trial"):
+            psd["contentType"] = "reel"
+            if post_type == "trial":
+                psd["trialParams"] = {"graduationStrategy": "MANUAL"}
+
+        if psd:
+            platform_entry["platformSpecificData"] = psd
+
         payload = {
-            "platforms": [{"platform": "instagram", "accountId": account_id}],
+            "platforms": [platform_entry],
             "content": caption,
         }
-        if media_url:
-            payload["mediaItems"] = [{"type": media_type, "url": media_url}]
+
+        if media_items:
+            payload["mediaItems"] = media_items
+            if cover_url and any(m["type"] == "video" for m in media_items):
+                payload["mediaItems"][0]["thumbnailUrl"] = cover_url
+
         if schedule_time_iso:
             payload["scheduledFor"] = schedule_time_iso
             payload["timezone"] = "Asia/Tehran"
         else:
             payload["publishNow"] = True
 
+        print(f"[schedule] payload: {payload}")
         resp = requests.post(
             "https://api.zernio.com/v1/posts",
             headers={

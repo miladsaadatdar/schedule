@@ -1,6 +1,7 @@
 import os
 import sys
 import subprocess
+import threading
 
 # نصب pyrogram در صورت نبود
 try:
@@ -11,15 +12,10 @@ except ImportError:
     r = subprocess.run([sys.executable, "-m", "pip", "install", "pyrofork"],
                        capture_output=True, text=True, timeout=120)
     print(f"[STARTUP] pip: exit={r.returncode} {r.stdout[-200:]} {r.stderr[-200:]}")
-    try:
-        import pyrogram
-        print(f"[STARTUP] pyrogram OK: {pyrogram.__version__}")
-    except ImportError as e:
-        print(f"[STARTUP] pyrogram FAILED: {e}")
 
 import telebot
 from telebot import types
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from database import save_post, get_user_posts, cancel_post
 from zernio import schedule_post_on_zernio, upload_media, get_zernio_accounts
@@ -43,7 +39,6 @@ FARSI_DAYS = {0: 'دوشنبه', 1: 'سه‌شنبه', 2: 'چهارشنبه',
 
 
 def check_access(message):
-    """بررسی دسترسی کاربر"""
     if ALLOWED_USERS and message.chat.id not in ALLOWED_USERS:
         bot.send_message(message.chat.id, "⛔ شما دسترسی به این ربات ندارید.")
         return False
@@ -63,9 +58,9 @@ def cmd_start(message):
 /schedule_post - زمان‌بندی پست جدید
 /list_posts - لیست پست‌ها
 /cancel_post - لغو پست
-/help - راهنما
 
-💡 می‌تونی مستقیم یه عکس یا ویدیو بفرستی تا زمان‌بندیش کنم!""")
+💡 مستقیم عکس یا ویدیو بفرست!
+📎 چند عکس پشت هم بفرست = پست اسلایدی""")
 
 
 @bot.message_handler(commands=['status'])
@@ -82,56 +77,44 @@ def cmd_status(message):
     lines.append(f"TELEGRAM_API_HASH: {'✅' if TELEGRAM_API_HASH else '❌'}")
     try:
         from pyrogram import Client
-        lines.append(f"pyrogram: ✅")
+        lines.append("pyrogram: ✅")
     except:
-        lines.append(f"pyrogram: ❌")
+        lines.append("pyrogram: ❌")
     bot.send_message(message.chat.id, "🔧 وضعیت:\n\n" + "\n".join(lines))
 
 
 @bot.message_handler(commands=['help'])
 def cmd_help(message):
-    bot.send_message(message.chat.id, """📱 راهنمای ربات:
+    bot.send_message(message.chat.id, """📱 راهنما:
 
-1️⃣ /schedule_post بزن یا مستقیم عکس/ویدیو بفرست
-2️⃣ پیج اینستاگرام رو انتخاب کن
-3️⃣ کپشن بنویس
-4️⃣ روز و ساعت رو انتخاب کن
-5️⃣ تایید کن!
+1️⃣ عکس یا ویدیو بفرست (یا چند عکس برای اسلایدی)
+2️⃣ /done بزن وقتی فایل‌ها تموم شد
+3️⃣ نوع پست، پیج، کپشن، زمان رو انتخاب کن
+4️⃣ تایید!
 
-❓ اکانت جدید اضافه کردی؟
-→ اکانت رو توی پنل مدیریت متصل کن
-→ ربات خودش اکانت جدید رو نشون می‌ده!""")
+❓ اکانت جدید؟ از پنل مدیریت وصلش کن، ربات خودش نشون میده.""")
 
 
 @bot.message_handler(commands=['schedule_post'])
 def cmd_schedule(message):
     if not check_access(message):
         return
-    user_data[message.chat.id] = {}
-    ask_for_media(message.chat.id)
+    user_data[message.chat.id] = {'files': []}
+    bot.send_message(message.chat.id, "📎 عکس یا ویدیو بفرست:\n\n💡 چند عکس پشت هم = پست اسلایدی\nوقتی تموم شد /done بزن")
 
 
-def ask_for_media(user_id):
-    msg = bot.send_message(user_id, "عکس یا ویدیوی پست رو بفرست:")
-    bot.register_next_step_handler(msg, step_media)
+# ─── جمع‌آوری فایل‌ها ───
 
-
-# ─── فوروارد یا ارسال مستقیم عکس/ویدیو → شروع زمان‌بندی ───
+media_group_timers = {}
 
 @bot.message_handler(content_types=['photo', 'video', 'document'])
-def direct_media(message):
-    """وقتی کاربر مستقیم عکس/ویدیو می‌فرسته (یا فوروارد می‌کنه)"""
+def collect_media(message):
     if not check_access(message):
         return
     user_id = message.chat.id
-    user_data[user_id] = {}
-    step_media(message)
 
-
-# ─── مراحل زمان‌بندی ───
-
-def step_media(message):
-    user_id = message.chat.id
+    if user_id not in user_data or 'files' not in user_data.get(user_id, {}):
+        user_data[user_id] = {'files': []}
 
     file_id = None
     media_type = "image"
@@ -146,28 +129,78 @@ def step_media(message):
         file_id = message.document.file_id
         mime = message.document.mime_type or ""
         media_type = "video" if "video" in mime else "image"
+
+    if not file_id:
+        return
+
+    user_data[user_id]['files'].append({'file_id': file_id, 'type': media_type})
+    count = len(user_data[user_id]['files'])
+
+    # اگه media group هست، صبر کن تا همه برسن
+    group_id = message.media_group_id
+    if group_id:
+        if user_id in media_group_timers:
+            media_group_timers[user_id].cancel()
+        timer = threading.Timer(2.0, _group_done, args=[user_id, count])
+        media_group_timers[user_id] = timer
+        timer.start()
+        return
+
+    if count == 1:
+        bot.send_message(user_id, f"✅ دریافت شد!\n\n📎 بیشتر بفرست برای اسلایدی\nیا /done بزن")
     else:
-        msg = bot.send_message(user_id, "لطفا عکس یا ویدیو بفرست!")
-        bot.register_next_step_handler(msg, step_media)
+        bot.send_message(user_id, f"✅ {count} فایل دریافت شد\n\n📎 بیشتر بفرست یا /done بزن")
+
+
+def _group_done(user_id, count):
+    bot.send_message(user_id, f"✅ {count} فایل دریافت شد\n\n📎 بیشتر بفرست یا /done بزن")
+
+
+@bot.message_handler(commands=['done'])
+def cmd_done(message):
+    user_id = message.chat.id
+    data = user_data.get(user_id, {})
+    files = data.get('files', [])
+
+    if not files:
+        bot.send_message(user_id, "هنوز فایلی نفرستادی! اول عکس یا ویدیو بفرست.")
         return
 
-    if user_id not in user_data:
-        user_data[user_id] = {}
+    # چک کن ویدیو داره یا نه
+    has_video = any(f['type'] == 'video' for f in files)
 
-    user_data[user_id]['media_type'] = media_type
+    if has_video and len(files) == 1:
+        markup = types.InlineKeyboardMarkup()
+        markup.add(
+            types.InlineKeyboardButton("🎬 ریلز", callback_data="vtype_reel"),
+            types.InlineKeyboardButton("🧪 ترایال", callback_data="vtype_trial"),
+        )
+        markup.add(types.InlineKeyboardButton("📱 پست معمولی", callback_data="vtype_feed"))
+        bot.send_message(user_id, "ویدیو رو به چه صورت پست کنم؟", reply_markup=markup)
+    else:
+        user_data[user_id]['post_type'] = 'feed'
+        show_cover_or_account(user_id)
 
-    bot.send_message(user_id, "⏳ در حال آپلود فایل...")
-    media_url, error = upload_media(bot, file_id, media_type)
 
-    if not media_url:
-        bot.send_message(user_id, f"❌ آپلود مشکل داشت!\n\nدلیل: {error}\n\nدوباره عکس/ویدیو بفرست.")
-        return
+@bot.callback_query_handler(func=lambda c: c.data.startswith('vtype_'))
+def cb_video_type(call):
+    try:
+        user_id = call.message.chat.id
+        vtype = call.data.replace('vtype_', '')
+        user_data[user_id]['post_type'] = vtype
+        bot.delete_message(user_id, call.message.message_id)
+        show_cover_or_account(user_id)
+    except Exception as e:
+        print(f"[ERROR] cb_video_type: {e}")
+        bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
 
-    user_data[user_id]['media_url'] = media_url
-    bot.send_message(user_id, "✅ فایل آپلود شد!")
 
-    if media_type == "video":
-        msg = bot.send_message(user_id, "📸 عکس کاور ریلز رو بفرست:\n\n(یا /skip بزن اگه کاور نمی‌خوای)")
+def show_cover_or_account(user_id):
+    files = user_data[user_id].get('files', [])
+    has_video = any(f['type'] == 'video' for f in files)
+
+    if has_video:
+        msg = bot.send_message(user_id, "📸 عکس کاور (thumbnail) بفرست:\n\n/skip اگه نمی‌خوای")
         bot.register_next_step_handler(msg, step_cover)
     else:
         show_account_picker(user_id)
@@ -177,23 +210,23 @@ def step_cover(message):
     user_id = message.chat.id
 
     if message.text and message.text.strip() == "/skip":
-        user_data[user_id]['cover_id'] = None
+        user_data[user_id]['cover_file_id'] = None
     elif message.photo:
-        user_data[user_id]['cover_id'] = message.photo[-1].file_id
+        user_data[user_id]['cover_file_id'] = message.photo[-1].file_id
     else:
-        msg = bot.send_message(user_id, "لطفا عکس بفرست یا /skip بزن:")
+        msg = bot.send_message(user_id, "عکس بفرست یا /skip بزن:")
         bot.register_next_step_handler(msg, step_cover)
         return
 
     show_account_picker(user_id)
 
 
-def show_account_picker(user_id):
-    """لیست اکانت‌های زرنیو رو نشون می‌ده"""
-    accounts = get_zernio_accounts()
+# ─── انتخاب اکانت ───
 
+def show_account_picker(user_id):
+    accounts = get_zernio_accounts()
     if not accounts:
-        bot.send_message(user_id, "❌ هیچ اکانت اینستاگرامی متصل نیست!\n\nاول اکانت رو از پنل مدیریت وصل کن.")
+        bot.send_message(user_id, "❌ هیچ اکانتی متصل نیست!\nاز پنل مدیریت وصل کن.")
         return
 
     markup = types.InlineKeyboardMarkup()
@@ -215,17 +248,19 @@ def cb_account(call):
         user_id = call.message.chat.id
         acc_id = call.data.replace('acc_', '')
         user_data[user_id]['account_id'] = acc_id
-
-        # نام اکانت رو از دکمه بگیر
-        user_data[user_id]['account_name'] = call.message.reply_markup.keyboard[0][0].text if call.message.reply_markup else acc_id
-
+        acc_name = acc_id
+        if call.message.reply_markup:
+            for row in call.message.reply_markup.keyboard:
+                for btn in row:
+                    if btn.callback_data == call.data:
+                        acc_name = btn.text
+        user_data[user_id]['account_name'] = acc_name
         bot.delete_message(user_id, call.message.message_id)
-
-        msg = bot.send_message(user_id, "📝 کپشن پست رو بنویس:")
+        msg = bot.send_message(user_id, "📝 کپشن بنویس:")
         bot.register_next_step_handler(msg, step_caption)
     except Exception as e:
         print(f"[ERROR] cb_account: {e}")
-        bot.send_message(call.message.chat.id, "❌ خطایی رخ داد! دوباره تلاش کن.")
+        bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
 
 
 def step_caption(message):
@@ -234,31 +269,26 @@ def step_caption(message):
     show_day_picker(user_id)
 
 
+# ─── زمان‌بندی ───
+
 def show_day_picker(user_id):
     now = tehran_now()
     markup = types.InlineKeyboardMarkup()
 
-    # امروز
     markup.add(types.InlineKeyboardButton(
         f"📌 امروز ({FARSI_DAYS[now.weekday()]})",
-        callback_data=f"day_{now.strftime('%Y-%m-%d')}"
-    ))
+        callback_data=f"day_{now.strftime('%Y-%m-%d')}"))
 
-    # فردا
     tomorrow = now + timedelta(days=1)
     markup.add(types.InlineKeyboardButton(
         f"فردا ({FARSI_DAYS[tomorrow.weekday()]})",
-        callback_data=f"day_{tomorrow.strftime('%Y-%m-%d')}"
-    ))
+        callback_data=f"day_{tomorrow.strftime('%Y-%m-%d')}"))
 
-    # بقیه هفته
     for i in range(2, 8):
         date = now + timedelta(days=i)
-        day_name = FARSI_DAYS[date.weekday()]
         markup.add(types.InlineKeyboardButton(
-            f"{day_name} {date.day}/{date.month}",
-            callback_data=f"day_{date.strftime('%Y-%m-%d')}"
-        ))
+            f"{FARSI_DAYS[date.weekday()]} {date.day}/{date.month}",
+            callback_data=f"day_{date.strftime('%Y-%m-%d')}"))
 
     bot.send_message(user_id, "📅 کی پست بشه؟", reply_markup=markup)
 
@@ -267,47 +297,24 @@ def show_day_picker(user_id):
 def cb_day(call):
     try:
         user_id = call.message.chat.id
-        selected_date = call.data.replace('day_', '')
-        user_data[user_id]['selected_date'] = selected_date
-
+        user_data[user_id]['selected_date'] = call.data.replace('day_', '')
         bot.delete_message(user_id, call.message.message_id)
-        show_time_picker(user_id, selected_date)
+        show_time_picker(user_id, user_data[user_id]['selected_date'])
     except Exception as e:
         print(f"[ERROR] cb_day: {e}")
-        bot.send_message(call.message.chat.id, "❌ خطایی رخ داد! دوباره تلاش کن.")
+        bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
 
 
 def show_time_picker(user_id, selected_date):
     markup = types.InlineKeyboardMarkup(row_width=4)
-
-    # ساعت‌ها گروه‌بندی شده
-    morning = []
-    afternoon = []
-    evening = []
-
-    for hour in range(6, 12):
-        morning.append(types.InlineKeyboardButton(
+    btns = []
+    for hour in range(6, 24):
+        btns.append(types.InlineKeyboardButton(
             f"{hour:02d}:00", callback_data=f"time_{selected_date}_{hour:02d}"))
-
-    for hour in range(12, 18):
-        afternoon.append(types.InlineKeyboardButton(
-            f"{hour:02d}:00", callback_data=f"time_{selected_date}_{hour:02d}"))
-
-    for hour in range(18, 24):
-        evening.append(types.InlineKeyboardButton(
-            f"{hour:02d}:00", callback_data=f"time_{selected_date}_{hour:02d}"))
+    markup.add(*btns)
 
     now = tehran_now()
-    text = f"⏰ ساعت چند؟ (وقت تهران)\n\nالان: {now.strftime('%H:%M')}"
-
-    # اضافه کردن با عنوان
-    all_btns = []
-    all_btns.extend(morning)
-    all_btns.extend(afternoon)
-    all_btns.extend(evening)
-    markup.add(*all_btns)
-
-    bot.send_message(user_id, text, reply_markup=markup)
+    bot.send_message(user_id, f"⏰ ساعت چند؟\n\nالان: {now.strftime('%H:%M')} تهران", reply_markup=markup)
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith('time_'))
@@ -320,33 +327,37 @@ def cb_time(call):
 
         schedule_display = f"{selected_date} ساعت {hour}:00"
         schedule_iso = f"{selected_date}T{hour}:00:00"
-
         user_data[user_id]['schedule_display'] = schedule_display
         user_data[user_id]['schedule_iso'] = schedule_iso
 
         bot.delete_message(user_id, call.message.message_id)
 
-        # تایید نهایی
         data = user_data[user_id]
-        confirm_text = f"""✅ خلاصه پست:
+        file_count = len(data.get('files', []))
+        pt = data.get('post_type', 'feed')
+        post_type_label = {"reel": "ریلز", "trial": "ترایال", "feed": "پست"}.get(pt, "پست")
+        media_label = f"{file_count} فایل (اسلایدی)" if file_count > 1 else ('ویدیو' if data.get('files', [{}])[0].get('type') == 'video' else 'عکس')
+
+        confirm_text = f"""✅ خلاصه:
 
 📝 {data['caption'][:100]}
 📅 {schedule_display}
 📱 {data.get('account_name', '?')}
-🎬 {'ویدیو' if data.get('media_type') == 'video' else 'عکس'}
+🎬 {post_type_label} — {media_label}
 
 تایید می‌کنی؟"""
 
         markup = types.InlineKeyboardMarkup()
         markup.add(
             types.InlineKeyboardButton("✅ تایید", callback_data="confirm_yes"),
-            types.InlineKeyboardButton("❌ لغو", callback_data="confirm_no")
-        )
+            types.InlineKeyboardButton("❌ لغو", callback_data="confirm_no"))
         bot.send_message(user_id, confirm_text, reply_markup=markup)
     except Exception as e:
         print(f"[ERROR] cb_time: {e}")
-        bot.send_message(call.message.chat.id, "❌ خطایی رخ داد! دوباره تلاش کن.")
+        bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
 
+
+# ─── تایید و آپلود ───
 
 @bot.callback_query_handler(func=lambda c: c.data == "confirm_yes")
 def cb_confirm(call):
@@ -355,25 +366,49 @@ def cb_confirm(call):
         data = user_data.get(user_id, {})
 
         bot.delete_message(user_id, call.message.message_id)
-        bot.send_message(user_id, "⏳ در حال زمان‌بندی...")
+
+        files = data.get('files', [])
+        if not files:
+            bot.send_message(user_id, "❌ فایلی نیست! از اول شروع کن.")
+            return
 
         caption = data.get('caption', '')
         schedule_display = data.get('schedule_display', '')
         schedule_iso = data.get('schedule_iso', '')
         account_id = data.get('account_id', '')
         account_name = data.get('account_name', '?')
-        media_url = data.get('media_url', '')
-        media_type = data.get('media_type', 'image')
+        post_type = data.get('post_type', 'feed')
+        cover_file_id = data.get('cover_file_id')
 
-        if not media_url:
-            bot.send_message(user_id, "❌ فایلی آپلود نشده! دوباره از اول شروع کن.")
-            return
+        # ── آپلود فایل‌ها ──
+        bot.send_message(user_id, f"⏳ در حال آپلود {len(files)} فایل...")
+
+        media_items = []
+        for i, f in enumerate(files):
+            url, err = upload_media(bot, f['file_id'], f['type'])
+            if not url:
+                print(f"[confirm] upload {i+1} failed: {err}")
+                bot.send_message(user_id, f"❌ آپلود فایل {i+1} مشکل داشت! دوباره تلاش کن.")
+                return
+            media_items.append({"type": f['type'], "url": url})
+            print(f"[confirm] file {i+1}/{len(files)} uploaded")
+
+        # آپلود کاور
+        cover_url = None
+        if cover_file_id:
+            cover_url, err = upload_media(bot, cover_file_id, "image")
+            if not cover_url:
+                print(f"[confirm] cover upload failed: {err}")
+
+        bot.send_message(user_id, "⏳ در حال زمان‌بندی...")
 
         # ذخیره در دیتابیس
         post = save_post(user_id, account_name, caption, schedule_display)
 
-        # ارسال برای زمان‌بندی
-        success, response = schedule_post_on_zernio(caption, media_url, schedule_iso, account_id, media_type)
+        # ارسال به سرویس
+        success, response = schedule_post_on_zernio(
+            caption, media_items, schedule_iso, account_id,
+            post_type=post_type, cover_url=cover_url)
 
         if success:
             post_id = post.get('id', '?') if post else '?'
@@ -384,17 +419,20 @@ def cb_confirm(call):
 📅 {schedule_display}""")
         else:
             print(f"[ERROR] schedule failed: {response}")
-            bot.send_message(user_id, f"⚠️ مشکل در زمان‌بندی!\n\nجزئیات: {response}")
+            bot.send_message(user_id, "⚠️ مشکل در زمان‌بندی! دوباره تلاش کن.")
+
+        user_data.pop(user_id, None)
 
     except Exception as e:
         print(f"[ERROR] cb_confirm: {e}")
         import traceback
         traceback.print_exc()
-        bot.send_message(call.message.chat.id, "❌ خطایی رخ داد! دوباره تلاش کن.")
+        bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "confirm_no")
 def cb_cancel(call):
+    user_data.pop(call.message.chat.id, None)
     bot.delete_message(call.message.chat.id, call.message.message_id)
     bot.send_message(call.message.chat.id, "❌ لغو شد!")
 
@@ -403,49 +441,36 @@ def cb_cancel(call):
 
 @bot.message_handler(commands=['list_posts'])
 def cmd_list(message):
-    user_id = message.chat.id
-    posts = get_user_posts(user_id)
-
+    posts = get_user_posts(message.chat.id)
     if not posts:
-        bot.send_message(user_id, "هیچ پست زمان‌بندی شده‌ای نیست.")
+        bot.send_message(message.chat.id, "هیچ پستی نیست.")
         return
-
-    text = "📅 پست‌های زمان‌بندی شده:\n\n"
+    text = "📅 پست‌ها:\n\n"
     for p in posts:
-        text += f"🆔 {p['id']} | ⏰ {p['schedule_time']}\n"
-        text += f"📝 {p['caption'][:40]}...\n"
-        text += "─" * 25 + "\n"
-
-    bot.send_message(user_id, text)
+        text += f"🆔 {p['id']} | ⏰ {p['schedule_time']}\n📝 {p['caption'][:40]}...\n" + "─" * 25 + "\n"
+    bot.send_message(message.chat.id, text)
 
 
 @bot.message_handler(commands=['cancel_post'])
 def cmd_cancel(message):
-    user_id = message.chat.id
-    posts = get_user_posts(user_id)
-
+    posts = get_user_posts(message.chat.id)
     if not posts:
-        bot.send_message(user_id, "هیچ پست برای لغو نیست.")
+        bot.send_message(message.chat.id, "هیچ پستی نیست.")
         return
-
     markup = types.InlineKeyboardMarkup()
     for p in posts:
         markup.add(types.InlineKeyboardButton(
             f"🗑️ {p['schedule_time']} - {p['caption'][:20]}...",
-            callback_data=f"cancelpost_{p['id']}"
-        ))
-
-    bot.send_message(user_id, "کدوم پست رو لغو کنم؟", reply_markup=markup)
+            callback_data=f"cancelpost_{p['id']}"))
+    bot.send_message(message.chat.id, "کدوم رو لغو کنم؟", reply_markup=markup)
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith('cancelpost_'))
 def cb_cancel_post(call):
-    user_id = call.message.chat.id
     post_id = int(call.data.replace('cancelpost_', ''))
-
     if cancel_post(post_id):
-        bot.delete_message(user_id, call.message.message_id)
-        bot.send_message(user_id, "✅ لغو شد!")
+        bot.delete_message(call.message.chat.id, call.message.message_id)
+        bot.send_message(call.message.chat.id, "✅ لغو شد!")
     else:
         bot.answer_callback_query(call.id, "❌ خطا!", show_alert=True)
 
