@@ -50,6 +50,19 @@ def cmd_start(message):
 💡 می‌تونی مستقیم یه عکس یا ویدیو بفرستی تا زمان‌بندیش کنم!""")
 
 
+@bot.message_handler(commands=['status'])
+def cmd_status(message):
+    if not check_access(message):
+        return
+    from zernio import SUPABASE_URL, SUPABASE_KEY, ZERNIO_API_KEY
+    lines = []
+    lines.append(f"SUPABASE_URL: {'✅' if SUPABASE_URL else '❌ ندارم!'}")
+    lines.append(f"SUPABASE_KEY: {'✅' if (SUPABASE_KEY and SUPABASE_KEY.startswith('eyJ')) else '❌ نداره یا اشتباهه!'}")
+    lines.append(f"ZERNIO_API_KEY: {'✅' if ZERNIO_API_KEY else '❌ ندارم!'}")
+    lines.append(f"TELEGRAM_TOKEN: {'✅' if TELEGRAM_TOKEN else '❌'}")
+    bot.send_message(message.chat.id, "🔧 وضعیت:\n\n" + "\n".join(lines))
+
+
 @bot.message_handler(commands=['help'])
 def cmd_help(message):
     bot.send_message(message.chat.id, """📱 راهنمای ربات:
