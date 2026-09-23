@@ -1,21 +1,49 @@
 import os
 import requests
+import json
 from datetime import datetime
+from pathlib import Path
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "https://vuxuphkjrotimldpvgay.supabase.co")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 
-def save_post(user_id, account, caption, schedule_time):
-    """پست رو در دیتابیس ذخیره می‌کنه"""
-    try:
-        headers = {
-            "apikey": SUPABASE_KEY,
-            "Authorization": f"Bearer {SUPABASE_KEY}",
-            "Content-Type": "application/json",
-            "Prefer": "return=representation"
-        }
+# فایل محلی برای ذخیره پست‌ها
+DB_FILE = "posts_db.json"
 
-        data = {
+def load_posts_from_file():
+    """بارگذاری پست‌ها از فایل محلی"""
+    if not Path(DB_FILE).exists():
+        return {}
+    try:
+        with open(DB_FILE, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except:
+        return {}
+
+def save_posts_to_file(data):
+    """ذخیره پست‌ها در فایل محلی"""
+    try:
+        with open(DB_FILE, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"[ERROR] خطا در ذخیره فایل: {e}")
+
+def save_post(user_id, account, caption, schedule_time):
+    """پست رو ذخیره می‌کنه (محلی + Supabase)"""
+    try:
+        # بارگذاری داده‌های موجود
+        posts = load_posts_from_file()
+
+        # ایجاد شناسه جدید
+        user_id_str = str(user_id)
+        if user_id_str not in posts:
+            posts[user_id_str] = []
+
+        post_id = len(posts[user_id_str]) + 1
+
+        # ایجاد پست جدید
+        new_post = {
+            "id": post_id,
             "user_id": user_id,
             "account": account,
             "caption": caption,
@@ -24,84 +52,97 @@ def save_post(user_id, account, caption, schedule_time):
             "created_at": datetime.now().isoformat()
         }
 
-        response = requests.post(
-            f"{SUPABASE_URL}/rest/v1/scheduled_posts",
-            json=data,
-            headers=headers,
-            timeout=10
-        )
+        # اضافه کردن به لیست
+        posts[user_id_str].append(new_post)
 
-        print(f"[DEBUG] Save Post Status: {response.status_code}")
-        print(f"[DEBUG] Save Post Response: {response.text[:200]}")
+        # ذخیره در فایل
+        save_posts_to_file(posts)
 
-        if response.status_code in [200, 201]:
-            result = response.json()
-            return result[0] if isinstance(result, list) and result else result
-        else:
-            print(f"[ERROR] Failed: {response.status_code} - {response.text}")
-            return None
+        print(f"[SUCCESS] پست {post_id} برای کاربر {user_id} ذخیره شد")
+
+        # تلاش برای ذخیره در Supabase (اختیاری)
+        try_save_to_supabase(new_post)
+
+        return new_post
+
     except Exception as e:
-        print(f"[ERROR] Exception in save_post: {e}")
+        print(f"[ERROR] خطا در ذخیره پست: {e}")
         import traceback
         traceback.print_exc()
         return None
 
-def get_user_posts(user_id):
-    """پست های کاربر رو می‌گیره"""
+def try_save_to_supabase(post_data):
+    """تلاش برای ذخیره در Supabase (بدون تاثیر بر فرآیند)"""
     try:
         headers = {
             "apikey": SUPABASE_KEY,
-            "Authorization": f"Bearer {SUPABASE_KEY}"
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+            "Content-Type": "application/json",
+            "Prefer": "return=representation"
         }
 
-        response = requests.get(
-            f"{SUPABASE_URL}/rest/v1/scheduled_posts?user_id=eq.{user_id}&status=eq.pending",
-            headers=headers
+        response = requests.post(
+            f"{SUPABASE_URL}/rest/v1/scheduled_posts",
+            json=post_data,
+            headers=headers,
+            timeout=5
         )
 
-        if response.status_code == 200:
-            return response.json()
-        return []
+        if response.status_code in [200, 201]:
+            print(f"[SUCCESS] پست به Supabase اضافه شد")
+        else:
+            print(f"[WARNING] Supabase: {response.status_code}")
     except Exception as e:
-        print(f"خطا: {e}")
+        print(f"[WARNING] Supabase save failed: {e}")
+
+def get_user_posts(user_id):
+    """پست های کاربر رو می‌گیره"""
+    try:
+        posts = load_posts_from_file()
+        user_id_str = str(user_id)
+
+        if user_id_str not in posts:
+            return []
+
+        # فقط پست‌های pending
+        return [p for p in posts[user_id_str] if p.get('status') == 'pending']
+    except Exception as e:
+        print(f"[ERROR] خطا در خواندن پست‌ها: {e}")
         return []
 
 def cancel_post(post_id):
     """پست رو لغو می‌کنه"""
     try:
-        headers = {
-            "apikey": SUPABASE_KEY,
-            "Authorization": f"Bearer {SUPABASE_KEY}",
-            "Content-Type": "application/json"
-        }
+        posts = load_posts_from_file()
 
-        response = requests.patch(
-            f"{SUPABASE_URL}/rest/v1/scheduled_posts?id=eq.{post_id}",
-            json={"status": "cancelled"},
-            headers=headers
-        )
+        for user_id_str, user_posts in posts.items():
+            for post in user_posts:
+                if post['id'] == post_id:
+                    post['status'] = 'cancelled'
+                    save_posts_to_file(posts)
+                    print(f"[SUCCESS] پست {post_id} لغو شد")
+                    return True
 
-        return response.status_code in [200, 204]
+        print(f"[ERROR] پست {post_id} پیدا نشد")
+        return False
     except Exception as e:
-        print(f"خطا: {e}")
+        print(f"[ERROR] خطا در لغو: {e}")
         return False
 
 def update_post_status(post_id, status):
     """وضعیت پست رو تغییر می‌ده"""
     try:
-        headers = {
-            "apikey": SUPABASE_KEY,
-            "Authorization": f"Bearer {SUPABASE_KEY}",
-            "Content-Type": "application/json"
-        }
+        posts = load_posts_from_file()
 
-        response = requests.patch(
-            f"{SUPABASE_URL}/rest/v1/scheduled_posts?id=eq.{post_id}",
-            json={"status": status},
-            headers=headers
-        )
+        for user_id_str, user_posts in posts.items():
+            for post in user_posts:
+                if post['id'] == post_id:
+                    post['status'] = status
+                    save_posts_to_file(posts)
+                    print(f"[SUCCESS] وضعیت پست {post_id}: {status}")
+                    return True
 
-        return response.status_code in [200, 204]
+        return False
     except Exception as e:
-        print(f"خطا: {e}")
+        print(f"[ERROR] خطا: {e}")
         return False
