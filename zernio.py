@@ -38,35 +38,35 @@ def upload_media(bot, file_id, media_type="image"):
         print(f"[upload] خطا در دانلود از تلگرام: {e}")
         return ""
 
-    # تلاش آپلود به Supabase Storage
-    if SUPABASE_URL and SUPABASE_KEY:
-        try:
-            path = f"{file_id[:20]}.{ext}"
-            headers = {
-                "apikey": SUPABASE_KEY,
-                "Authorization": f"Bearer {SUPABASE_KEY}",
-                "Content-Type": content_type,
-                "x-upsert": "true",
-            }
-            resp = requests.post(
-                f"{SUPABASE_URL}/storage/v1/object/media/{path}",
-                headers=headers,
-                data=file_bytes,
-                timeout=60,
-            )
-            if resp.status_code in (200, 201):
-                public_url = f"{SUPABASE_URL}/storage/v1/object/public/media/{path}"
-                print(f"[upload] Supabase OK: {public_url}")
-                return public_url
-            else:
-                print(f"[upload] Supabase failed: {resp.status_code} {resp.text[:200]}")
-        except Exception as e:
-            print(f"[upload] Supabase error: {e}")
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        print(f"[upload] SUPABASE_URL or SUPABASE_KEY is missing!")
+        return ""
 
-    # فال‌بک: URL تلگرام
-    tg_url = f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{file_info.file_path}"
-    print(f"[upload] fallback to telegram URL")
-    return tg_url
+    try:
+        import time
+        path = f"{int(time.time())}_{file_id[:12]}.{ext}"
+        headers = {
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+            "Content-Type": content_type,
+            "x-upsert": "true",
+        }
+        resp = requests.post(
+            f"{SUPABASE_URL}/storage/v1/object/media/{path}",
+            headers=headers,
+            data=file_bytes,
+            timeout=60,
+        )
+        print(f"[upload] Supabase response: {resp.status_code} {resp.text[:200]}")
+        if resp.status_code in (200, 201):
+            public_url = f"{SUPABASE_URL}/storage/v1/object/public/media/{path}"
+            print(f"[upload] OK: {public_url}")
+            return public_url
+        else:
+            return ""
+    except Exception as e:
+        print(f"[upload] Supabase error: {e}")
+        return ""
 
 
 def schedule_post_on_zernio(caption, media_url, schedule_time_iso, account_id, media_type="image"):
