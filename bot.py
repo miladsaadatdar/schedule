@@ -4,7 +4,7 @@ from telebot import types
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from database import save_post, get_user_posts, cancel_post
-from zernio import schedule_post_on_zernio
+from zernio import schedule_post_on_zernio, upload_telegram_file_to_supabase
 
 load_dotenv()
 
@@ -85,15 +85,41 @@ def receive_media_step(message):
     user_id = message.chat.id
 
     if message.photo:
-        user_data[user_id]['media_id'] = message.photo[-1].file_id
+        file_id = message.photo[-1].file_id
+        user_data[user_id]['media_type'] = 'image'
+        ext = 'jpg'
     elif message.video:
-        user_data[user_id]['media_id'] = message.video.file_id
+        file_id = message.video.file_id
+        user_data[user_id]['media_type'] = 'video'
+        ext = 'mp4'
+    elif message.document:
+        file_id = message.document.file_id
+        mime = message.document.mime_type or ""
+        if "video" in mime:
+            user_data[user_id]['media_type'] = 'video'
+            ext = 'mp4'
+        elif "image" in mime:
+            user_data[user_id]['media_type'] = 'image'
+            ext = 'jpg'
+        else:
+            msg = bot.send_message(user_id, "لطفا عکس یا ویدیو بفرست!")
+            bot.register_next_step_handler(msg, receive_media_step)
+            return
     else:
         msg = bot.send_message(user_id, "لطفا عکس یا ویدیو بفرست!")
         bot.register_next_step_handler(msg, receive_media_step)
         return
 
-    msg = bot.send_message(user_id, "الان متن پست (کپشن) رو بفرست:")
+    bot.send_message(user_id, "⏳ در حال آپلود فایل...")
+
+    public_url = upload_telegram_file_to_supabase(bot, file_id, ext)
+    if public_url:
+        user_data[user_id]['media_url'] = public_url
+        msg = bot.send_message(user_id, "✅ فایل آپلود شد!\n\nالان متن پست (کپشن) رو بفرست:")
+    else:
+        user_data[user_id]['media_url'] = ""
+        msg = bot.send_message(user_id, "⚠️ آپلود فایل مشکل داشت ولی ادامه بده.\n\nالان متن پست (کپشن) رو بفرست:")
+
     bot.register_next_step_handler(msg, receive_caption_step)
 
 def receive_caption_step(message):
@@ -160,8 +186,10 @@ def time_selected(call):
     hour = parts[1]
     minute = parts[2]
 
-    schedule_time = f"{selected_date} {hour}:{minute}"
-    user_data[user_id]['schedule_time'] = schedule_time
+    schedule_time_display = f"{selected_date} {hour}:{minute}"
+    schedule_time_iso = f"{selected_date}T{hour}:{minute}:00"
+    user_data[user_id]['schedule_time'] = schedule_time_display
+    user_data[user_id]['schedule_time_iso'] = schedule_time_iso
 
     # حذف پیام قبلی
     bot.delete_message(user_id, call.message.message_id)
@@ -197,17 +225,19 @@ def confirm_schedule(call):
 
     caption = user_data[user_id]['caption']
     schedule_time = user_data[user_id]['schedule_time']
+    schedule_time_iso = user_data[user_id]['schedule_time_iso']
     account = user_data[user_id]['account']
-    media_id = user_data[user_id]['media_id']
+    media_url = user_data[user_id].get('media_url', '')
+    media_type = user_data[user_id].get('media_type', 'image')
 
-    # ذخیره در Supabase
+    # ذخیره در دیتابیس
     post = save_post(user_id, account, caption, schedule_time)
 
     if post:
         post_id = post.get('id')
 
         # ارسال به Zernio
-        success, zernio_id = schedule_post_on_zernio(caption, media_id, schedule_time, ZERNIO_PAGE_ID)
+        success, zernio_id = schedule_post_on_zernio(caption, media_url, schedule_time_iso, media_type)
 
         # حذف پیام قبلی
         bot.delete_message(user_id, call.message.message_id)
