@@ -360,7 +360,7 @@ def cb_confirm(call):
 📅 {schedule_display}""")
         else:
             print(f"[ERROR] schedule failed: {response}")
-            bot.send_message(user_id, "⚠️ مشکل در زمان‌بندی پست! لطفا دوباره تلاش کن.")
+            bot.send_message(user_id, f"⚠️ مشکل در زمان‌بندی!\n\nجزئیات: {response}")
 
     except Exception as e:
         print(f"[ERROR] cb_confirm: {e}")
