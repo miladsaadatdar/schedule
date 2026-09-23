@@ -1,4 +1,22 @@
 import os
+import subprocess
+
+# نصب pyrogram در صورت نبود
+try:
+    import pyrogram
+    print(f"[STARTUP] pyrogram OK: {pyrogram.__version__}")
+except ImportError:
+    print("[STARTUP] pyrogram not found, installing pyrofork...")
+    r = subprocess.run(["pip", "install", "pyrofork"], capture_output=True, text=True, timeout=120)
+    print(f"[STARTUP] pip exit={r.returncode}")
+    print(f"[STARTUP] pip stdout: {r.stdout[-300:]}")
+    print(f"[STARTUP] pip stderr: {r.stderr[-300:]}")
+    try:
+        import pyrogram
+        print(f"[STARTUP] pyrogram OK after install: {pyrogram.__version__}")
+    except ImportError as e:
+        print(f"[STARTUP] pyrogram STILL FAILED: {e}")
+
 import telebot
 from telebot import types
 from datetime import datetime, timedelta, timezone, tzinfo

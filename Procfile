@@ -1,1 +1,1 @@
-worker: pip install pyrofork && python bot.py
+worker: python bot.py
