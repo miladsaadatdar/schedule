@@ -11,7 +11,8 @@ def save_post(user_id, account, caption, schedule_time):
         headers = {
             "apikey": SUPABASE_KEY,
             "Authorization": f"Bearer {SUPABASE_KEY}",
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
+            "Prefer": "return=representation"
         }
 
         data = {
@@ -26,14 +27,23 @@ def save_post(user_id, account, caption, schedule_time):
         response = requests.post(
             f"{SUPABASE_URL}/rest/v1/scheduled_posts",
             json=data,
-            headers=headers
+            headers=headers,
+            timeout=10
         )
 
+        print(f"[DEBUG] Save Post Status: {response.status_code}")
+        print(f"[DEBUG] Save Post Response: {response.text[:200]}")
+
         if response.status_code in [200, 201]:
-            return response.json()[0] if response.json() else None
-        return None
+            result = response.json()
+            return result[0] if isinstance(result, list) and result else result
+        else:
+            print(f"[ERROR] Failed: {response.status_code} - {response.text}")
+            return None
     except Exception as e:
-        print(f"خطا در ذخیره: {e}")
+        print(f"[ERROR] Exception in save_post: {e}")
+        import traceback
+        traceback.print_exc()
         return None
 
 def get_user_posts(user_id):
