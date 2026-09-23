@@ -129,10 +129,19 @@ def step_media(message):
     if user_id not in user_data:
         user_data[user_id] = {}
 
-    user_data[user_id]['file_id'] = file_id
     user_data[user_id]['media_type'] = media_type
 
-    # اگه ویدیوئه، کاور بخواه
+    # فوری آپلود کن
+    bot.send_message(user_id, "⏳ در حال آپلود فایل...")
+    media_url, error = upload_media(bot, file_id, media_type)
+
+    if not media_url:
+        bot.send_message(user_id, f"❌ آپلود فایل مشکل داشت!\n\nدلیل: {error}\n\nدوباره عکس/ویدیو بفرست.")
+        return
+
+    user_data[user_id]['media_url'] = media_url
+    bot.send_message(user_id, "✅ فایل آپلود شد!")
+
     if media_type == "video":
         msg = bot.send_message(user_id, "📸 عکس کاور ریلز رو بفرست:\n\n(یا /skip بزن اگه کاور نمی‌خوای)")
         bot.register_next_step_handler(msg, step_cover)
@@ -329,18 +338,15 @@ def cb_confirm(call):
         schedule_iso = data.get('schedule_iso', '')
         account_id = data.get('account_id', '')
         account_name = data.get('account_name', '?')
-        file_id = data.get('file_id', '')
+        media_url = data.get('media_url', '')
         media_type = data.get('media_type', 'image')
+
+        if not media_url:
+            bot.send_message(user_id, "❌ فایلی آپلود نشده! دوباره از اول شروع کن.")
+            return
 
         # ذخیره در دیتابیس
         post = save_post(user_id, account_name, caption, schedule_display)
-
-        # آپلود فایل
-        media_url = upload_media(bot, file_id, media_type) if file_id else ""
-
-        if not media_url:
-            bot.send_message(user_id, "❌ مشکل در آپلود فایل! دوباره تلاش کن.")
-            return
 
         # ارسال برای زمان‌بندی
         success, response = schedule_post_on_zernio(caption, media_url, schedule_iso, account_id, media_type)

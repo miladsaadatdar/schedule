@@ -32,39 +32,35 @@ def get_zernio_accounts():
 
 
 def upload_media(bot, file_id, media_type="image"):
+    """Returns (url, error). url is empty on failure."""
     ext = "mp4" if media_type == "video" else "jpg"
     content_type = "video/mp4" if media_type == "video" else "image/jpeg"
 
-    # ۱) چک متغیرها
     if not SUPABASE_URL or not SUPABASE_KEY:
-        print(f"[upload] FATAL: SUPABASE_URL={bool(SUPABASE_URL)} SUPABASE_KEY={bool(SUPABASE_KEY)}")
-        return ""
+        return "", "تنظیمات سرور ناقصه"
 
     if SUPABASE_KEY.startswith("sbp_"):
-        print("[upload] FATAL: SUPABASE_KEY is sbp_ token, need JWT (eyJ...)")
-        return ""
+        return "", "کلید دیتابیس اشتباهه"
 
-    # ۲) دانلود از تلگرام
-    file_bytes = None
+    # ۱) دانلود از تلگرام
     try:
         file_info = bot.get_file(file_id)
         file_bytes = bot.download_file(file_info.file_path)
-        print(f"[upload] telegram download OK: {len(file_bytes)} bytes, path={file_info.file_path}")
+        size_kb = len(file_bytes) // 1024
+        print(f"[upload] telegram OK: {size_kb}KB")
     except Exception as e:
-        print(f"[upload] telegram download FAILED: {e}")
-        return ""
+        print(f"[upload] telegram FAILED: {e}")
+        return "", f"دانلود از تلگرام مشکل داشت ({e})"
 
-    if not file_bytes or len(file_bytes) == 0:
-        print("[upload] FATAL: file_bytes is empty")
-        return ""
+    if not file_bytes:
+        return "", "فایل خالیه"
 
-    # ۳) آپلود به Supabase Storage
+    # ۲) آپلود به Supabase
     filename = f"{int(time.time())}_{file_id[:10]}.{ext}"
-    upload_url = f"{SUPABASE_URL}/storage/v1/object/media/{filename}"
 
     try:
         resp = requests.post(
-            upload_url,
+            f"{SUPABASE_URL}/storage/v1/object/media/{filename}",
             headers={
                 "apikey": SUPABASE_KEY,
                 "Authorization": f"Bearer {SUPABASE_KEY}",
@@ -74,21 +70,19 @@ def upload_media(bot, file_id, media_type="image"):
             data=file_bytes,
             timeout=120,
         )
-        print(f"[upload] supabase status={resp.status_code} body={resp.text[:300]}")
+        print(f"[upload] supabase: {resp.status_code} {resp.text[:200]}")
 
         if resp.status_code in (200, 201):
             public_url = f"{SUPABASE_URL}/storage/v1/object/public/media/{filename}"
-            print(f"[upload] SUCCESS: {public_url}")
-            return public_url
+            print(f"[upload] OK: {public_url}")
+            return public_url, ""
         else:
-            print(f"[upload] FAILED: {resp.status_code}")
-            return ""
+            return "", f"آپلود به سرور: {resp.status_code}"
     except requests.exceptions.Timeout:
-        print("[upload] TIMEOUT uploading to supabase")
-        return ""
+        return "", "تایم‌اوت آپلود (فایل بزرگه؟)"
     except Exception as e:
-        print(f"[upload] ERROR: {e}")
-        return ""
+        print(f"[upload] error: {e}")
+        return "", f"خطای آپلود: {e}"
 
 
 def schedule_post_on_zernio(caption, media_url, schedule_time_iso, account_id, media_type="image"):
