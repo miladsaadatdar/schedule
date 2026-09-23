@@ -119,6 +119,8 @@ def schedule_post_on_zernio(caption, media_items, schedule_time_iso, account_id,
             psd["contentType"] = "reel"
             if post_type == "trial":
                 psd["trialParams"] = {"graduationStrategy": "MANUAL"}
+        if cover_url:
+            psd["instagramThumbnail"] = cover_url
 
         if psd:
             platform_entry["platformSpecificData"] = psd
@@ -130,8 +132,6 @@ def schedule_post_on_zernio(caption, media_items, schedule_time_iso, account_id,
 
         if media_items:
             payload["mediaItems"] = media_items
-            if cover_url and any(m["type"] == "video" for m in media_items):
-                payload["mediaItems"][0]["thumbnailUrl"] = cover_url
 
         if schedule_time_iso:
             payload["scheduledFor"] = schedule_time_iso
