@@ -2,31 +2,41 @@ import os
 import requests
 
 ZERNIO_API_KEY = os.getenv("ZERNIO_API_KEY")
-ZERNIO_PAGE_ID = os.getenv("ZERNIO_PAGE_ID")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 
 
+def get_zernio_accounts():
+    """لیست اکانت‌های متصل به زرنیو رو می‌گیره"""
+    try:
+        resp = requests.get(
+            "https://api.zernio.com/v1/accounts",
+            headers={"Authorization": f"Bearer {ZERNIO_API_KEY}"},
+            timeout=15,
+        )
+        print(f"[zernio] GET /v1/accounts status={resp.status_code} body={resp.text[:500]}")
+        if resp.ok:
+            return resp.json().get("accounts", [])
+        return []
+    except Exception as e:
+        print(f"[zernio] خطا در دریافت اکانت‌ها: {e}")
+        return []
+
+
 def get_telegram_file_url(bot, file_id):
-    """URL عمومی فایل تلگرام رو می‌گیره"""
+    """URL فایل تلگرام"""
     try:
         file_info = bot.get_file(file_id)
         return f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{file_info.file_path}"
     except Exception as e:
-        print(f"[telegram] خطا در گرفتن URL فایل: {e}")
+        print(f"[telegram] خطا: {e}")
         return ""
 
 
-def schedule_post_on_zernio(caption, media_url, schedule_time_iso, media_type="image"):
-    """پست رو توی زرنیو زمان‌بندی می‌کنه.
-    schema از docs.zernio.com/posts/create-post."""
+def schedule_post_on_zernio(caption, media_url, schedule_time_iso, account_id, media_type="image"):
+    """پست رو توی زرنیو زمان‌بندی می‌کنه"""
     try:
-        platform_entry = {
-            "platform": "instagram",
-            "accountId": ZERNIO_PAGE_ID,
-        }
-
         payload = {
-            "platforms": [platform_entry],
+            "platforms": [{"platform": "instagram", "accountId": account_id}],
             "content": caption,
         }
 
@@ -39,7 +49,7 @@ def schedule_post_on_zernio(caption, media_url, schedule_time_iso, media_type="i
         else:
             payload["publishNow"] = True
 
-        print(f"[zernio] POST /v1/posts payload keys={list(payload.keys())} media={'yes' if media_url else 'no'}")
+        print(f"[zernio] POST /v1/posts account={account_id} media={'yes' if media_url else 'no'}")
 
         resp = requests.post(
             "https://api.zernio.com/v1/posts",
