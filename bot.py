@@ -109,33 +109,21 @@ def step_media(message):
     user_id = message.chat.id
 
     file_id = None
-    file_size = 0
     media_type = "image"
 
     if message.photo:
         file_id = message.photo[-1].file_id
-        file_size = message.photo[-1].file_size or 0
         media_type = "image"
     elif message.video:
         file_id = message.video.file_id
-        file_size = message.video.file_size or 0
         media_type = "video"
     elif message.document:
         file_id = message.document.file_id
-        file_size = message.document.file_size or 0
         mime = message.document.mime_type or ""
         media_type = "video" if "video" in mime else "image"
     else:
         msg = bot.send_message(user_id, "لطفا عکس یا ویدیو بفرست!")
         bot.register_next_step_handler(msg, step_media)
-        return
-
-    # چک سایز — تلگرام حداکثر 20 مگ اجازه دانلود میده به ربات
-    if file_size > 20 * 1024 * 1024:
-        size_mb = file_size // (1024 * 1024)
-        bot.send_message(user_id, f"❌ فایل خیلی بزرگه! ({size_mb} مگابایت)\n\n"
-            "حداکثر 20 مگابایت مجازه.\n\n"
-            "💡 اگه ویدیوئه، بجای ارسال به عنوان «فایل»، به عنوان «ویدیو» بفرستش تا تلگرام فشرده‌ش کنه.")
         return
 
     if user_id not in user_data:

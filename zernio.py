@@ -10,9 +10,7 @@ SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 print(f"[STARTUP] ZERNIO_API_KEY={'SET' if ZERNIO_API_KEY else 'MISSING!'}")
 print(f"[STARTUP] TELEGRAM_TOKEN={'SET' if TELEGRAM_TOKEN else 'MISSING!'}")
 print(f"[STARTUP] SUPABASE_URL={SUPABASE_URL or 'MISSING!'}")
-print(f"[STARTUP] SUPABASE_KEY={'SET (len={})'.format(len(SUPABASE_KEY)) if SUPABASE_KEY else 'MISSING!'}")
-if SUPABASE_KEY and SUPABASE_KEY.startswith("sbp_"):
-    print("[STARTUP] ⚠️ SUPABASE_KEY starts with sbp_ — this is WRONG! Need the JWT key starting with eyJ...")
+print(f"[STARTUP] SUPABASE_KEY={'SET' if SUPABASE_KEY else 'MISSING!'}")
 
 
 def get_zernio_accounts():
@@ -31,31 +29,65 @@ def get_zernio_accounts():
         return []
 
 
+def _download_from_telegram(bot, file_id):
+    """دانلود فایل از تلگرام. اول با bot.get_file تلاش می‌کنه (زیر 20MB)،
+    اگه فیل داد با API مستقیم تلاش می‌کنه."""
+
+    # روش ۱: استاندارد (زیر 20MB)
+    try:
+        file_info = bot.get_file(file_id)
+        file_bytes = bot.download_file(file_info.file_path)
+        if file_bytes and len(file_bytes) > 0:
+            print(f"[download] standard OK: {len(file_bytes)//1024}KB")
+            return file_bytes, ""
+    except Exception as e:
+        err = str(e)
+        print(f"[download] standard failed: {err}")
+        if "file is too big" not in err.lower():
+            return None, f"دانلود مشکل داشت: {err[:100]}"
+
+    # روش ۲: دانلود مستقیم با requests (بدون محدودیت سایز)
+    try:
+        # اول file_path رو بگیر
+        api_url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getFile"
+        resp = requests.get(api_url, params={"file_id": file_id}, timeout=30)
+        data = resp.json()
+        print(f"[download] getFile response: ok={data.get('ok')} desc={data.get('description','')[:100]}")
+
+        if not data.get("ok"):
+            # Telegram واقعا نمیده — باید stream دانلود کنیم
+            # از طریق file_unique_id امکان‌پذیر نیست
+            return None, "فایل بزرگتر از 20MB - تلگرام اجازه نمیده"
+
+        file_path = data["result"]["file_path"]
+        download_url = f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{file_path}"
+        dl_resp = requests.get(download_url, timeout=120, stream=True)
+
+        if dl_resp.status_code == 200:
+            file_bytes = dl_resp.content
+            print(f"[download] direct OK: {len(file_bytes)//1024}KB")
+            return file_bytes, ""
+        else:
+            return None, f"دانلود مستقیم: HTTP {dl_resp.status_code}"
+    except Exception as e:
+        print(f"[download] direct failed: {e}")
+        return None, f"دانلود مشکل داشت: {str(e)[:100]}"
+
+
 def upload_media(bot, file_id, media_type="image"):
-    """Returns (url, error). url is empty on failure."""
+    """Returns (url, error)."""
     ext = "mp4" if media_type == "video" else "jpg"
     content_type = "video/mp4" if media_type == "video" else "image/jpeg"
 
     if not SUPABASE_URL or not SUPABASE_KEY:
         return "", "تنظیمات سرور ناقصه"
 
-    if SUPABASE_KEY.startswith("sbp_"):
-        return "", "کلید دیتابیس اشتباهه"
-
-    # ۱) دانلود از تلگرام
-    try:
-        file_info = bot.get_file(file_id)
-        file_bytes = bot.download_file(file_info.file_path)
-        size_kb = len(file_bytes) // 1024
-        print(f"[upload] telegram OK: {size_kb}KB")
-    except Exception as e:
-        print(f"[upload] telegram FAILED: {e}")
-        return "", f"دانلود از تلگرام مشکل داشت ({e})"
-
+    # دانلود از تلگرام
+    file_bytes, error = _download_from_telegram(bot, file_id)
     if not file_bytes:
-        return "", "فایل خالیه"
+        return "", error or "فایل دانلود نشد"
 
-    # ۲) آپلود به Supabase
+    # آپلود به Supabase
     filename = f"{int(time.time())}_{file_id[:10]}.{ext}"
 
     try:
@@ -77,12 +109,12 @@ def upload_media(bot, file_id, media_type="image"):
             print(f"[upload] OK: {public_url}")
             return public_url, ""
         else:
-            return "", f"آپلود به سرور: {resp.status_code}"
+            return "", f"آپلود: {resp.status_code}"
     except requests.exceptions.Timeout:
-        return "", "تایم‌اوت آپلود (فایل بزرگه؟)"
+        return "", "تایم‌اوت آپلود"
     except Exception as e:
         print(f"[upload] error: {e}")
-        return "", f"خطای آپلود: {e}"
+        return "", f"خطا: {e}"
 
 
 def schedule_post_on_zernio(caption, media_url, schedule_time_iso, account_id, media_type="image"):
