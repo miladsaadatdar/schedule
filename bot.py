@@ -54,12 +54,19 @@ def cmd_start(message):
 def cmd_status(message):
     if not check_access(message):
         return
-    from zernio import SUPABASE_URL, SUPABASE_KEY, ZERNIO_API_KEY
+    from zernio import SUPABASE_URL, SUPABASE_KEY, ZERNIO_API_KEY, TELEGRAM_API_ID, TELEGRAM_API_HASH
     lines = []
-    lines.append(f"SUPABASE_URL: {'✅' if SUPABASE_URL else '❌ ندارم!'}")
-    lines.append(f"SUPABASE_KEY: {'✅' if (SUPABASE_KEY and SUPABASE_KEY.startswith('eyJ')) else '❌ نداره یا اشتباهه!'}")
-    lines.append(f"ZERNIO_API_KEY: {'✅' if ZERNIO_API_KEY else '❌ ندارم!'}")
+    lines.append(f"SUPABASE_URL: {'✅' if SUPABASE_URL else '❌'}")
+    lines.append(f"SUPABASE_KEY: {'✅' if (SUPABASE_KEY and SUPABASE_KEY.startswith('eyJ')) else '❌'}")
+    lines.append(f"ZERNIO_API_KEY: {'✅' if ZERNIO_API_KEY else '❌'}")
     lines.append(f"TELEGRAM_TOKEN: {'✅' if TELEGRAM_TOKEN else '❌'}")
+    lines.append(f"TELEGRAM_API_ID: {'✅' if TELEGRAM_API_ID else '❌'}")
+    lines.append(f"TELEGRAM_API_HASH: {'✅' if TELEGRAM_API_HASH else '❌'}")
+    try:
+        from pyrogram import Client
+        lines.append(f"pyrogram: ✅")
+    except:
+        lines.append(f"pyrogram: ❌ نصب نشده!")
     bot.send_message(message.chat.id, "🔧 وضعیت:\n\n" + "\n".join(lines))
 
 
