@@ -72,10 +72,12 @@ def _download_from_telegram(bot, file_id):
                 return buf.getvalue()
 
         loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
         try:
             file_bytes = loop.run_until_complete(_pyro_dl())
         finally:
             loop.close()
+            asyncio.set_event_loop(None)
 
         if file_bytes and len(file_bytes) > 0:
             print(f"[download] pyrogram OK: {len(file_bytes)//1024}KB")
