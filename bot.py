@@ -478,21 +478,53 @@ def cb_confirm(call):
         # ذخیره در دیتابیس
         post = save_post(user_id, account_name, caption, schedule_display)
 
-        # ارسال به سرویس
-        success, response = schedule_post_on_zernio(
-            caption, media_items, schedule_iso, account_id,
-            post_type=post_type, cover_url=cover_url)
+        # استوری‌ها باید به‌صورت جداگانه ارسال شوند.
+        # هر فایل = یک استوری، با همان ترتیب دریافت‌شده.
+        if post_type == 'story':
+            successes = 0
+            for i, item in enumerate(media_items):
+                success, response = schedule_post_on_zernio(
+                    '', [item], schedule_iso, account_id,
+                    post_type='story', cover_url=None)
+                if success:
+                    successes += 1
+                else:
+                    print(f"[ERROR] story {i + 1} schedule failed: {response}")
+                    bot.send_message(
+                        user_id,
+                        f"⚠️ استوری شماره {i + 1} زمان‌بندی نشد."
+                    )
 
-        if success:
-            post_id = post.get('id', '?') if post else '?'
-            bot.send_message(user_id, f"""✅ پست زمان‌بندی شد!
+            if successes == len(media_items):
+                bot.send_message(
+                    user_id,
+                    f"""✅ {successes} استوری زمان‌بندی شد!
+
+📱 {account_name}
+📅 {schedule_display}
+📎 ترتیب فایل‌ها حفظ شد."""
+                )
+            else:
+                bot.send_message(
+                    user_id,
+                    f"⚠️ {successes} از {len(media_items)} استوری زمان‌بندی شد."
+                )
+        else:
+            # پست / ریلز / ترایال
+            success, response = schedule_post_on_zernio(
+                caption, media_items, schedule_iso, account_id,
+                post_type=post_type, cover_url=cover_url)
+
+            if success:
+                post_id = post.get('id', '?') if post else '?'
+                bot.send_message(user_id, f"""✅ پست زمان‌بندی شد!
 
 🆔 {post_id}
 📱 {account_name}
 📅 {schedule_display}""")
-        else:
-            print(f"[ERROR] schedule failed: {response}")
-            bot.send_message(user_id, "⚠️ مشکل در زمان‌بندی! دوباره تلاش کن.")
+            else:
+                print(f"[ERROR] schedule failed: {response}")
+                bot.send_message(user_id, "⚠️ مشکل در زمان‌بندی! دوباره تلاش کن.")
 
         user_data.pop(user_id, None)
 
