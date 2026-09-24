@@ -48,19 +48,28 @@ def check_access(message):
 # ─── دستورات ───
 
 @bot.message_handler(commands=['start'])
+def main_menu():
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("📱 زمان‌بندی پست", callback_data="menu_feed"))
+    markup.add(types.InlineKeyboardButton("📷 زمان‌بندی استوری", callback_data="menu_story"))
+    markup.add(
+        types.InlineKeyboardButton("📅 لیست پست‌ها", callback_data="menu_list"),
+        types.InlineKeyboardButton("🗑 لغو پست", callback_data="menu_cancel")
+    )
+    return markup
+
+
+@bot.message_handler(commands=['start'])
 def cmd_start(message):
     if not check_access(message):
         return
-    bot.send_message(message.chat.id, f"""سلام {message.from_user.first_name}! 👋
+    bot.send_message(message.chat.id, f"""سلام {message.from_user.first_name}!
 
-من ربات زمان‌بندی پست اینستاگرام هستم.
+من ربات زمان‌بندی محتوای اینستاگرام هستم.
 
-/schedule_post - زمان‌بندی پست جدید
-/list_posts - لیست پست‌ها
-/cancel_post - لغو پست
-
-💡 مستقیم عکس یا ویدیو بفرست!
-📎 چند عکس پشت هم بفرست = پست اسلایدی""")
+📎 حتی می‌تونی فایل‌ها رو مستقیم برای من Forward کنی.
+اگر نوع محتوا مشخص نباشه، قبل از ادامه ازت می‌پرسم که پست هست یا استوری.""",
+                     reply_markup=main_menu())
 
 
 @bot.message_handler(commands=['status'])
@@ -95,12 +104,40 @@ def cmd_help(message):
 ❓ اکانت جدید؟ از پنل مدیریت وصلش کن، ربات خودش نشون میده.""")
 
 
+def start_collection(user_id, post_type=None):
+    user_data[user_id] = {'files': []}
+    if post_type:
+        user_data[user_id]['post_type'] = post_type
+    bot.send_message(user_id, "📎 عکس یا ویدیو بفرست:\n\n💡 چند فایل پشت هم بفرست.\nوقتی تموم شد /done بزن")
+
+
 @bot.message_handler(commands=['schedule_post'])
 def cmd_schedule(message):
     if not check_access(message):
         return
-    user_data[message.chat.id] = {'files': []}
-    bot.send_message(message.chat.id, "📎 عکس یا ویدیو بفرست:\n\n💡 چند عکس پشت هم = پست اسلایدی\nوقتی تموم شد /done بزن")
+    start_collection(message.chat.id, 'feed')
+
+
+@bot.callback_query_handler(func=lambda c: c.data in ('menu_feed', 'menu_story', 'menu_list', 'menu_cancel'))
+def cb_menu(call):
+    user_id = call.message.chat.id
+    try:
+        if call.data == 'menu_feed':
+            bot.delete_message(user_id, call.message.message_id)
+            start_collection(user_id, 'feed')
+        elif call.data == 'menu_story':
+            bot.delete_message(user_id, call.message.message_id)
+            start_collection(user_id, 'story')
+        elif call.data == 'menu_list':
+            bot.delete_message(user_id, call.message.message_id)
+            cmd_list(call.message)
+        elif call.data == 'menu_cancel':
+            bot.delete_message(user_id, call.message.message_id)
+            cmd_cancel(call.message)
+        bot.answer_callback_query(call.id)
+    except Exception as e:
+        print(f"[ERROR] cb_menu: {e}")
+        bot.answer_callback_query(call.id, "خطا!", show_alert=True)
 
 
 # ─── جمع‌آوری فایل‌ها ───
@@ -146,14 +183,32 @@ def collect_media(message):
         timer.start()
         return
 
-    if count == 1:
-        bot.send_message(user_id, f"✅ دریافت شد!\n\n📎 بیشتر بفرست برای اسلایدی\nیا /done بزن")
+    if user_data[user_id].get('post_type'):
+        if count == 1:
+            bot.send_message(user_id, "✅ دریافت شد!\n\n📎 فایل‌های بیشتری بفرست یا /done بزن")
+        else:
+            bot.send_message(user_id, f"✅ {count} فایل دریافت شد\n\n📎 بیشتر بفرست یا /done بزن")
+    elif count == 1:
+        ask_content_type(user_id)
+    else:
+        pass
+
+
+def _group_done(user_id, count):
+    data = user_data.get(user_id, {})
+    if not data.get('post_type'):
+        ask_content_type(user_id)
     else:
         bot.send_message(user_id, f"✅ {count} فایل دریافت شد\n\n📎 بیشتر بفرست یا /done بزن")
 
 
-def _group_done(user_id, count):
-    bot.send_message(user_id, f"✅ {count} فایل دریافت شد\n\n📎 بیشتر بفرست یا /done بزن")
+def ask_content_type(user_id):
+    markup = types.InlineKeyboardMarkup()
+    markup.add(
+        types.InlineKeyboardButton("📱 پست", callback_data="vtype_feed"),
+        types.InlineKeyboardButton("📷 استوری", callback_data="vtype_story")
+    )
+    bot.send_message(user_id, "این محتوا برای کجاست؟", reply_markup=markup)
 
 
 @bot.message_handler(commands=['done'])
@@ -166,30 +221,11 @@ def cmd_done(message):
         bot.send_message(user_id, "هنوز فایلی نفرستادی! اول عکس یا ویدیو بفرست.")
         return
 
-    # چک کن ویدیو داره یا نه
-    has_video = any(f['type'] == 'video' for f in files)
+    if not data.get('post_type'):
+        ask_content_type(user_id)
+        return
 
-    if has_video and len(files) == 1:
-        markup = types.InlineKeyboardMarkup()
-        markup.add(
-            types.InlineKeyboardButton("🎬 ریلز", callback_data="vtype_reel"),
-            types.InlineKeyboardButton("🧪 ترایال", callback_data="vtype_trial"),
-        )
-        markup.add(
-            types.InlineKeyboardButton("📱 پست معمولی", callback_data="vtype_feed"),
-            types.InlineKeyboardButton("📷 استوری", callback_data="vtype_story"),
-        )
-        bot.send_message(user_id, "ویدیو رو به چه صورت پست کنم؟", reply_markup=markup)
-    elif len(files) == 1:
-        markup = types.InlineKeyboardMarkup()
-        markup.add(
-            types.InlineKeyboardButton("📱 پست", callback_data="vtype_feed"),
-            types.InlineKeyboardButton("📷 استوری", callback_data="vtype_story"),
-        )
-        bot.send_message(user_id, "عکس رو به چه صورت پست کنم؟", reply_markup=markup)
-    else:
-        user_data[user_id]['post_type'] = 'feed'
-        show_cover_or_account(user_id)
+    continue_after_type(user_id)
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith('vtype_'))
@@ -197,12 +233,26 @@ def cb_video_type(call):
     try:
         user_id = call.message.chat.id
         vtype = call.data.replace('vtype_', '')
+        user_data.setdefault(user_id, {'files': []})
         user_data[user_id]['post_type'] = vtype
         bot.delete_message(user_id, call.message.message_id)
-        show_cover_or_account(user_id)
+        continue_after_type(user_id)
+        bot.answer_callback_query(call.id)
     except Exception as e:
         print(f"[ERROR] cb_video_type: {e}")
         bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
+
+
+def continue_after_type(user_id):
+    data = user_data.get(user_id, {})
+    files = data.get('files', [])
+    if not files:
+        return
+
+    if data.get('post_type') == 'story':
+        show_account_picker(user_id)
+    else:
+        show_cover_or_account(user_id)
 
 
 def show_cover_or_account(user_id):
