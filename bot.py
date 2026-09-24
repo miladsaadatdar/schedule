@@ -175,8 +175,18 @@ def cmd_done(message):
             types.InlineKeyboardButton("🎬 ریلز", callback_data="vtype_reel"),
             types.InlineKeyboardButton("🧪 ترایال", callback_data="vtype_trial"),
         )
-        markup.add(types.InlineKeyboardButton("📱 پست معمولی", callback_data="vtype_feed"))
+        markup.add(
+            types.InlineKeyboardButton("📱 پست معمولی", callback_data="vtype_feed"),
+            types.InlineKeyboardButton("📷 استوری", callback_data="vtype_story"),
+        )
         bot.send_message(user_id, "ویدیو رو به چه صورت پست کنم؟", reply_markup=markup)
+    elif len(files) == 1:
+        markup = types.InlineKeyboardMarkup()
+        markup.add(
+            types.InlineKeyboardButton("📱 پست", callback_data="vtype_feed"),
+            types.InlineKeyboardButton("📷 استوری", callback_data="vtype_story"),
+        )
+        bot.send_message(user_id, "عکس رو به چه صورت پست کنم؟", reply_markup=markup)
     else:
         user_data[user_id]['post_type'] = 'feed'
         show_cover_or_account(user_id)
@@ -198,8 +208,9 @@ def cb_video_type(call):
 def show_cover_or_account(user_id):
     files = user_data[user_id].get('files', [])
     has_video = any(f['type'] == 'video' for f in files)
+    post_type = user_data[user_id].get('post_type', 'feed')
 
-    if has_video:
+    if has_video and post_type != 'story':
         msg = bot.send_message(user_id, "📸 عکس کاور (thumbnail) بفرست:\n\n/skip اگه نمی‌خوای")
         bot.register_next_step_handler(msg, step_cover)
     else:
@@ -256,8 +267,12 @@ def cb_account(call):
                         acc_name = btn.text
         user_data[user_id]['account_name'] = acc_name
         bot.delete_message(user_id, call.message.message_id)
-        msg = bot.send_message(user_id, "📝 کپشن بنویس:")
-        bot.register_next_step_handler(msg, step_caption)
+        if user_data[user_id].get('post_type') == 'story':
+            user_data[user_id]['caption'] = ''
+            show_publish_picker(user_id)
+        else:
+            msg = bot.send_message(user_id, "📝 کپشن بنویس:")
+            bot.register_next_step_handler(msg, step_caption)
     except Exception as e:
         print(f"[ERROR] cb_account: {e}")
         bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
@@ -266,15 +281,16 @@ def cb_account(call):
 def step_caption(message):
     user_id = message.chat.id
     user_data[user_id]['caption'] = message.text
-    show_day_picker(user_id)
+    show_publish_picker(user_id)
 
 
 # ─── زمان‌بندی ───
 
-def show_day_picker(user_id):
-    now = tehran_now()
+def show_publish_picker(user_id):
     markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("⚡ همین الان", callback_data="day_now"))
 
+    now = tehran_now()
     markup.add(types.InlineKeyboardButton(
         f"📌 امروز ({FARSI_DAYS[now.weekday()]})",
         callback_data=f"day_{now.strftime('%Y-%m-%d')}"))
@@ -297,9 +313,15 @@ def show_day_picker(user_id):
 def cb_day(call):
     try:
         user_id = call.message.chat.id
-        user_data[user_id]['selected_date'] = call.data.replace('day_', '')
         bot.delete_message(user_id, call.message.message_id)
-        show_time_picker(user_id, user_data[user_id]['selected_date'])
+
+        if call.data == "day_now":
+            user_data[user_id]['schedule_display'] = "همین الان"
+            user_data[user_id]['schedule_iso'] = None
+            show_confirm(user_id)
+        else:
+            user_data[user_id]['selected_date'] = call.data.replace('day_', '')
+            show_time_picker(user_id, user_data[user_id]['selected_date'])
     except Exception as e:
         print(f"[ERROR] cb_day: {e}")
         bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
@@ -325,36 +347,37 @@ def cb_time(call):
         selected_date = parts[0]
         hour = parts[1]
 
-        schedule_display = f"{selected_date} ساعت {hour}:00"
-        schedule_iso = f"{selected_date}T{hour}:00:00"
-        user_data[user_id]['schedule_display'] = schedule_display
-        user_data[user_id]['schedule_iso'] = schedule_iso
+        user_data[user_id]['schedule_display'] = f"{selected_date} ساعت {hour}:00"
+        user_data[user_id]['schedule_iso'] = f"{selected_date}T{hour}:00:00"
 
         bot.delete_message(user_id, call.message.message_id)
-
-        data = user_data[user_id]
-        file_count = len(data.get('files', []))
-        pt = data.get('post_type', 'feed')
-        post_type_label = {"reel": "ریلز", "trial": "ترایال", "feed": "پست"}.get(pt, "پست")
-        media_label = f"{file_count} فایل (اسلایدی)" if file_count > 1 else ('ویدیو' if data.get('files', [{}])[0].get('type') == 'video' else 'عکس')
-
-        confirm_text = f"""✅ خلاصه:
-
-📝 {data['caption'][:100]}
-📅 {schedule_display}
-📱 {data.get('account_name', '?')}
-🎬 {post_type_label} — {media_label}
-
-تایید می‌کنی؟"""
-
-        markup = types.InlineKeyboardMarkup()
-        markup.add(
-            types.InlineKeyboardButton("✅ تایید", callback_data="confirm_yes"),
-            types.InlineKeyboardButton("❌ لغو", callback_data="confirm_no"))
-        bot.send_message(user_id, confirm_text, reply_markup=markup)
+        show_confirm(user_id)
     except Exception as e:
         print(f"[ERROR] cb_time: {e}")
         bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
+
+
+def show_confirm(user_id):
+    data = user_data[user_id]
+    file_count = len(data.get('files', []))
+    pt = data.get('post_type', 'feed')
+    post_type_label = {"reel": "ریلز", "trial": "ترایال", "feed": "پست", "story": "استوری"}.get(pt, "پست")
+    media_label = f"{file_count} فایل (اسلایدی)" if file_count > 1 else ('ویدیو' if data.get('files', [{}])[0].get('type') == 'video' else 'عکس')
+    schedule_display = data.get('schedule_display', '')
+
+    lines = ["✅ خلاصه:\n"]
+    if data.get('caption'):
+        lines.append(f"📝 {data['caption'][:100]}")
+    lines.append(f"📅 {schedule_display}")
+    lines.append(f"📱 {data.get('account_name', '?')}")
+    lines.append(f"🎬 {post_type_label} — {media_label}")
+    lines.append("\nتایید می‌کنی؟")
+
+    markup = types.InlineKeyboardMarkup()
+    markup.add(
+        types.InlineKeyboardButton("✅ تایید", callback_data="confirm_yes"),
+        types.InlineKeyboardButton("❌ لغو", callback_data="confirm_no"))
+    bot.send_message(user_id, "\n".join(lines), reply_markup=markup)
 
 
 # ─── تایید و آپلود ───

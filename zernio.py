@@ -11,7 +11,7 @@ SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 TELEGRAM_API_ID = os.getenv("TELEGRAM_API_ID")
 TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH")
 
-BOT_VERSION = "v8"
+BOT_VERSION = "v9"
 print(f"[STARTUP {BOT_VERSION}] SUPABASE={'OK' if SUPABASE_URL else 'NO'} API_ID={'OK' if TELEGRAM_API_ID else 'NO'}")
 
 
@@ -119,6 +119,8 @@ def schedule_post_on_zernio(caption, media_items, schedule_time_iso, account_id,
             psd["contentType"] = "reel"
             if post_type == "trial":
                 psd["trialParams"] = {"graduationStrategy": "MANUAL"}
+        elif post_type == "story":
+            psd["contentType"] = "story"
         if cover_url:
             psd["instagramThumbnail"] = cover_url
 
