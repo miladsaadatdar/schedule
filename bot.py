@@ -47,7 +47,6 @@ def check_access(message):
 
 # ─── دستورات ───
 
-@bot.message_handler(commands=['start'])
 def main_menu():
     markup = types.InlineKeyboardMarkup()
     markup.add(types.InlineKeyboardButton("📱 زمان‌بندی پست", callback_data="menu_feed"))
@@ -236,7 +235,11 @@ def cb_video_type(call):
         user_data.setdefault(user_id, {'files': []})
         user_data[user_id]['post_type'] = vtype
         bot.delete_message(user_id, call.message.message_id)
-        continue_after_type(user_id)
+        bot.send_message(
+            user_id,
+            "✅ نوع محتوا انتخاب شد: " + ("استوری" if vtype == "story" else "پست") +
+            "\\n\\n📎 فایل‌های بیشتری بفرست یا وقتی تمام شد /done بزن."
+        )
         bot.answer_callback_query(call.id)
     except Exception as e:
         print(f"[ERROR] cb_video_type: {e}")
