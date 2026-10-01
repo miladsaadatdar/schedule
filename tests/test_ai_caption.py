@@ -14,10 +14,22 @@ from ai_caption import (
 class CaptionTemplateTests(unittest.TestCase):
     def test_loads_templates_by_account_id(self):
         templates = load_caption_templates(
-            '{"account-123":{"tone":"friendly","cta":"DM us","structure":"hook, body, CTA"}}'
+            '{"account-123":{"tone":"friendly","cta":"DM us","structure":"hook, body, CTA","example":"Sample caption"}}'
         )
 
         self.assertEqual(templates["account-123"]["cta"], "DM us")
+        self.assertEqual(templates["account-123"]["example"], "Sample caption")
+
+    def test_example_is_optional_and_must_be_text(self):
+        templates = load_caption_templates(
+            '{"account-123":{"tone":"friendly","cta":"DM us","structure":"hook, body, CTA"}}'
+        )
+        self.assertNotIn("example", templates["account-123"])
+
+        with self.assertRaises(CaptionConfigurationError):
+            load_caption_templates(
+                '{"account-123":{"tone":"friendly","cta":"DM us","structure":"hook, body, CTA","example":123}}'
+            )
 
     def test_rejects_invalid_template_shape(self):
         with self.assertRaises(CaptionConfigurationError):
@@ -53,6 +65,7 @@ class CaptionGenerationTests(unittest.TestCase):
                     "tone": "دوستانه",
                     "cta": "برای خرید پیام بده.",
                     "structure": "هوک، معرفی، CTA",
+                    "example": "نمونه: معرفی محصول با لحن صمیمی و دعوت به خرید.",
                 },
                 "account-456": {
                     "tone": "رسمی",
@@ -71,6 +84,10 @@ class CaptionGenerationTests(unittest.TestCase):
         prompt = kwargs["json"]["messages"][0]["content"]
         self.assertIn("دوستانه", prompt)
         self.assertIn("برای خرید پیام بده.", prompt)
+        self.assertIn("نمونه: معرفی محصول با لحن صمیمی و دعوت به خرید.", prompt)
+        self.assertIn("Adapt the example to the new topic", prompt)
+        self.assertIn("do not reuse topic-specific claims", prompt)
+        self.assertIn("fixed CTA above must still be included verbatim", prompt)
         self.assertNotIn("با ما تماس بگیرید.", prompt)
         self.assertIn("معرفی محصول جدید", kwargs["json"]["messages"][1]["content"])
 
