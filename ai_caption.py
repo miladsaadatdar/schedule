@@ -58,6 +58,10 @@ def load_caption_templates(raw_templates=None):
             raise CaptionConfigurationError(
                 f"قالب اکانت {account_id} باید مقدار متنی tone، cta و structure داشته باشد."
             )
+        if "example" in template and not isinstance(template["example"], str):
+            raise CaptionConfigurationError(
+                f"نمونه کپشن اکانت {account_id} باید متن باشد."
+            )
         if not template["tone"].strip() or not template["structure"].strip():
             raise CaptionConfigurationError(
                 f"tone و structure قالب اکانت {account_id} نباید خالی باشند."
@@ -116,6 +120,15 @@ def generate_caption(
         f"Fixed CTA (include verbatim): {template['cta']}\n"
         f"Structure: {template['structure']}"
     )
+    example = template.get("example", "").strip()
+    if example:
+        system_prompt += (
+            "\n\nReference example for this account (style and structure only):\n"
+            f"{example}\n"
+            "Adapt the example to the new topic; do not reuse topic-specific claims, "
+            "facts, offers, names, or details unless they are relevant to the new topic. "
+            "The account's fixed CTA above must still be included verbatim."
+        )
     payload = {
         "model": model,
         "messages": [
