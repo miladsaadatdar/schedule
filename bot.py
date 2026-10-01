@@ -28,6 +28,7 @@ bot = telebot.TeleBot(TELEGRAM_TOKEN)
 
 user_data = {}
 user_data_lock = threading.RLock()
+media_feedback_timers = {}
 
 ALLOWED_USERS = [int(x) for x in os.getenv("ALLOWED_USERS", "").split(",") if x.strip()]
 
@@ -107,6 +108,7 @@ def cmd_help(message):
 
 def start_collection(user_id):
     with user_data_lock:
+        _cancel_media_feedback_locked(user_id)
         user_data[user_id] = {'files': []}
     bot.send_message(
         user_id,
@@ -144,6 +146,31 @@ def cb_menu(call):
 
 
 # ─── جمع‌آوری فایل‌ها ───
+
+def _cancel_media_feedback_locked(user_id):
+    pending = media_feedback_timers.pop(user_id, None)
+    if pending:
+        pending[1].cancel()
+
+
+def _send_media_feedback(user_id, token):
+    with user_data_lock:
+        pending = media_feedback_timers.get(user_id)
+        if not pending or pending[0] is not token:
+            return
+        media_feedback_timers.pop(user_id, None)
+        data = user_data.get(user_id, {})
+        if data.get('collection_complete'):
+            return
+        count = len(data.get('files', []))
+
+    if count:
+        bot.send_message(
+            user_id,
+            f"✅ {count} فایل دریافت شد.\n"
+            "اگر فایل دیگری نداری، /done بزن تا نوع محتوا را انتخاب کنی."
+        )
+
 
 @bot.message_handler(content_types=['photo', 'video', 'document'])
 def collect_media(message):
@@ -184,6 +211,14 @@ def collect_media(message):
                 'type': media_type,
                 'message_id': message.message_id,
             })
+            _cancel_media_feedback_locked(user_id)
+            token = object()
+            timer = threading.Timer(
+                1.5, _send_media_feedback, args=(user_id, token)
+            )
+            timer.daemon = True
+            media_feedback_timers[user_id] = (token, timer)
+            timer.start()
     if collection_complete:
         bot.send_message(
             user_id,
@@ -205,6 +240,7 @@ def ask_content_type(user_id):
 def cmd_done(message):
     user_id = message.chat.id
     with user_data_lock:
+        _cancel_media_feedback_locked(user_id)
         data = user_data.get(user_id, {})
         files = data.get('files', [])
 
