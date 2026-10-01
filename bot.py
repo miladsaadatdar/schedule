@@ -22,11 +22,6 @@ load_dotenv()
 
 from database import save_post, get_user_posts, cancel_post
 from zernio import schedule_post_on_zernio, upload_media, get_zernio_accounts
-from ai_caption import (
-    CaptionConfigurationError,
-    CaptionGenerationError,
-    generate_caption,
-)
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
@@ -83,7 +78,6 @@ def cmd_status(message):
     if not check_access(message):
         return
     from zernio import SUPABASE_URL, SUPABASE_KEY, ZERNIO_API_KEY, ZERNIO_API_KEYS, TELEGRAM_API_ID, TELEGRAM_API_HASH, BOT_VERSION
-    from ai_caption import load_caption_templates
     lines = [f"نسخه: {BOT_VERSION}"]
     lines.append(f"SUPABASE_URL: {'✅' if SUPABASE_URL else '❌'}")
     lines.append(f"SUPABASE_KEY: {'✅' if (SUPABASE_KEY and SUPABASE_KEY.startswith('eyJ')) else '❌'}")
@@ -92,11 +86,6 @@ def cmd_status(message):
     lines.append(f"TELEGRAM_TOKEN: {'✅' if TELEGRAM_TOKEN else '❌'}")
     lines.append(f"TELEGRAM_API_ID: {'✅' if TELEGRAM_API_ID else '❌'}")
     lines.append(f"TELEGRAM_API_HASH: {'✅' if TELEGRAM_API_HASH else '❌'}")
-    lines.append(f"CAPTION_AI_API_KEY: {'✅' if os.getenv('CAPTION_AI_API_KEY') else '❌'}")
-    try:
-        lines.append(f"قالب کپشن: {len(load_caption_templates())} اکانت")
-    except CaptionConfigurationError:
-        lines.append("قالب کپشن: ❌ تنظیم نامعتبر")
     try:
         from pyrogram import Client
         lines.append("pyrogram: ✅")
@@ -111,8 +100,8 @@ def cmd_help(message):
 
 1️⃣ عکس یا ویدیو بفرست (یا چند فایل برای اسلایدی)
 2️⃣ /done بزن وقتی ارسال فایل‌ها تموم شد
-3️⃣ نوع محتوا و پیج رو انتخاب کن، بعد موضوع پست رو بنویس تا کپشن متناسب با قالب پیج ساخته بشه
-4️⃣ کپشن رو تایید یا دستی ویرایش کن، بعد زمان رو انتخاب کن
+3️⃣ نوع محتوا (پست، استوری یا ترایال)، پیج، کپشن و زمان رو انتخاب کن
+4️⃣ تایید!
 
 ❓ اکانت جدید؟ از پنل مدیریت وصلش کن، ربات خودش نشون میده.""")
 
@@ -401,109 +390,17 @@ def cb_account(call):
             user_data[user_id]['caption'] = ''
             show_publish_picker(user_id)
         else:
-            msg = bot.send_message(
-                user_id,
-                "📝 موضوع پست را در چند جمله توضیح بده تا بر اساس قالب این پیج کپشن بسازم:"
-            )
-            bot.register_next_step_handler(msg, step_caption_topic)
+            msg = bot.send_message(user_id, "📝 کپشن بنویس:")
+            bot.register_next_step_handler(msg, step_caption)
     except Exception as e:
         print(f"[ERROR] cb_account: {e}")
         bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
 
 
-def step_caption_topic(message):
-    user_id = message.chat.id
-    topic = (message.text or "").strip()
-    if not topic:
-        msg = bot.send_message(user_id, "لطفاً موضوع پست را به‌صورت متن بنویس:")
-        bot.register_next_step_handler(msg, step_caption_topic)
-        return
-    if len(topic) > 4000:
-        msg = bot.send_message(user_id, "توضیح موضوع خیلی طولانی است؛ کوتاه‌ترش کن:")
-        bot.register_next_step_handler(msg, step_caption_topic)
-        return
-    user_data[user_id]['caption_topic'] = topic
-    _generate_caption_for_user(user_id)
-
-
-def _request_manual_caption(user_id, reason):
-    user_data[user_id]['awaiting_caption_choice'] = False
-    msg = bot.send_message(
-        user_id,
-        f"⚠️ {reason}\n\nبرای ادامه کپشن را دستی بنویس:"
-    )
-    bot.register_next_step_handler(msg, step_caption)
-
-
-def _generate_caption_for_user(user_id):
-    data = user_data.get(user_id, {})
-    account_id = data.get('account_id')
-    topic = data.get('caption_topic', '')
-    if not account_id or not topic:
-        _request_manual_caption(
-            user_id, "اطلاعات پیج یا موضوع پست پیدا نشد."
-        )
-        return
-
-    bot.send_message(user_id, "✨ در حال نوشتن کپشن متناسب با قالب این پیج...")
-    try:
-        caption = generate_caption(topic, account_id)
-    except (CaptionConfigurationError, CaptionGenerationError) as exc:
-        print(f"[caption] generation unavailable: {exc}")
-        _request_manual_caption(user_id, str(exc))
-        return
-
-    data['generated_caption'] = caption
-    data['awaiting_caption_choice'] = True
-    markup = types.InlineKeyboardMarkup()
-    markup.add(
-        types.InlineKeyboardButton("✅ استفاده از کپشن", callback_data="caption_use"),
-        types.InlineKeyboardButton("✏️ ویرایش دستی", callback_data="caption_edit"),
-    )
-    markup.add(types.InlineKeyboardButton(
-        "🔄 ساخت دوباره", callback_data="caption_regenerate"
-    ))
-    bot.send_message(user_id, f"✨ کپشن پیشنهادی:\n\n{caption}", reply_markup=markup)
-
-
 def step_caption(message):
     user_id = message.chat.id
-    caption = (message.text or "").strip()
-    if not caption:
-        msg = bot.send_message(user_id, "لطفاً کپشن را به‌صورت متن بنویس:")
-        bot.register_next_step_handler(msg, step_caption)
-        return
-    user_data[user_id]['caption'] = caption
-    user_data[user_id]['awaiting_caption_choice'] = False
+    user_data[user_id]['caption'] = message.text
     show_publish_picker(user_id)
-
-
-@bot.callback_query_handler(func=lambda c: c.data in (
-    'caption_use', 'caption_edit', 'caption_regenerate'
-))
-def cb_caption_action(call):
-    user_id = call.message.chat.id
-    data = user_data.get(user_id, {})
-    if not data.get('awaiting_caption_choice'):
-        bot.answer_callback_query(call.id, "این کپشن دیگر در دسترس نیست.", show_alert=True)
-        return
-
-    if call.data == 'caption_use':
-        data['caption'] = data.pop('generated_caption')
-        data['awaiting_caption_choice'] = False
-        bot.delete_message(user_id, call.message.message_id)
-        bot.answer_callback_query(call.id)
-        show_publish_picker(user_id)
-    elif call.data == 'caption_edit':
-        data['awaiting_caption_choice'] = False
-        bot.delete_message(user_id, call.message.message_id)
-        bot.answer_callback_query(call.id)
-        msg = bot.send_message(user_id, "✏️ کپشن دلخواهت را بنویس:")
-        bot.register_next_step_handler(msg, step_caption)
-    else:
-        bot.delete_message(user_id, call.message.message_id)
-        bot.answer_callback_query(call.id)
-        _generate_caption_for_user(user_id)
 
 
 # ─── زمان‌بندی ───
