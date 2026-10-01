@@ -5,6 +5,9 @@ import tempfile
 import requests
 
 ZERNIO_API_KEY = os.getenv("ZERNIO_API_KEY")
+ZERNIO_API_KEYS = [
+    key for key in (ZERNIO_API_KEY, os.getenv("ZERNIO_API_KEY_2")) if key
+]
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
@@ -16,19 +19,23 @@ print(f"[STARTUP {BOT_VERSION}] SUPABASE={'OK' if SUPABASE_URL else 'NO'} API_ID
 
 
 def get_zernio_accounts():
-    try:
-        resp = requests.get(
-            "https://api.zernio.com/v1/accounts",
-            headers={"Authorization": f"Bearer {ZERNIO_API_KEY}"},
-            timeout=15,
-        )
-        if resp.ok:
-            return resp.json().get("accounts", [])
-        return []
-    except Exception as e:
-        print(f"[accounts] error: {e}")
-        return []
-
+    accounts = []
+    for key_index, api_key in enumerate(ZERNIO_API_KEYS):
+        try:
+            resp = requests.get(
+                "https://api.zernio.com/v1/accounts",
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=15,
+            )
+            if not resp.ok:
+                print(f"[accounts] key {key_index + 1} failed: HTTP {resp.status_code}")
+                continue
+            for account in resp.json().get("accounts", []):
+                account["_zernio_key_index"] = key_index
+                accounts.append(account)
+        except Exception as e:
+            print(f"[accounts] key {key_index + 1} error: {e}")
+    return accounts
 
 def _download_from_telegram(bot, file_id):
     try:
@@ -110,8 +117,11 @@ def upload_media(bot, file_id, media_type="image"):
 
 
 def schedule_post_on_zernio(caption, media_items, schedule_time_iso, account_id,
-                            post_type="feed", cover_url=None):
+                            post_type="feed", cover_url=None, api_key=None):
     try:
+        api_key = api_key or (ZERNIO_API_KEYS[0] if ZERNIO_API_KEYS else None)
+        if not api_key:
+            return False, "ZERNIO_API_KEY تنظیم نشده"
         platform_entry = {"platform": "instagram", "accountId": account_id}
 
         psd = {}
@@ -145,7 +155,7 @@ def schedule_post_on_zernio(caption, media_items, schedule_time_iso, account_id,
         resp = requests.post(
             "https://api.zernio.com/v1/posts",
             headers={
-                "Authorization": f"Bearer {ZERNIO_API_KEY}",
+                "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             },
             json=payload,

@@ -17,15 +17,17 @@ import telebot
 from telebot import types
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
-from database import save_post, get_user_posts, cancel_post
-from zernio import schedule_post_on_zernio, upload_media, get_zernio_accounts
 
 load_dotenv()
+
+from database import save_post, get_user_posts, cancel_post
+from zernio import schedule_post_on_zernio, upload_media, get_zernio_accounts
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 
 user_data = {}
+user_data_lock = threading.RLock()
 
 ALLOWED_USERS = [int(x) for x in os.getenv("ALLOWED_USERS", "").split(",") if x.strip()]
 
@@ -49,8 +51,7 @@ def check_access(message):
 
 def main_menu():
     markup = types.InlineKeyboardMarkup()
-    markup.add(types.InlineKeyboardButton("📱 زمان‌بندی پست", callback_data="menu_feed"))
-    markup.add(types.InlineKeyboardButton("📷 زمان‌بندی استوری", callback_data="menu_story"))
+    markup.add(types.InlineKeyboardButton("📅 زمان‌بندی محتوا", callback_data="menu_schedule"))
     markup.add(
         types.InlineKeyboardButton("📅 لیست پست‌ها", callback_data="menu_list"),
         types.InlineKeyboardButton("🗑 لغو پست", callback_data="menu_cancel")
@@ -67,7 +68,7 @@ def cmd_start(message):
 من ربات زمان‌بندی محتوای اینستاگرام هستم.
 
 📎 حتی می‌تونی فایل‌ها رو مستقیم برای من Forward کنی.
-اگر نوع محتوا مشخص نباشه، قبل از ادامه ازت می‌پرسم که پست هست یا استوری.""",
+بعد از ارسال فایل‌ها و زدن /done، نوع محتوا (پست، استوری یا ترایال) رو انتخاب کن.""",
                      reply_markup=main_menu())
 
 
@@ -75,11 +76,12 @@ def cmd_start(message):
 def cmd_status(message):
     if not check_access(message):
         return
-    from zernio import SUPABASE_URL, SUPABASE_KEY, ZERNIO_API_KEY, TELEGRAM_API_ID, TELEGRAM_API_HASH, BOT_VERSION
+    from zernio import SUPABASE_URL, SUPABASE_KEY, ZERNIO_API_KEY, ZERNIO_API_KEYS, TELEGRAM_API_ID, TELEGRAM_API_HASH, BOT_VERSION
     lines = [f"نسخه: {BOT_VERSION}"]
     lines.append(f"SUPABASE_URL: {'✅' if SUPABASE_URL else '❌'}")
     lines.append(f"SUPABASE_KEY: {'✅' if (SUPABASE_KEY and SUPABASE_KEY.startswith('eyJ')) else '❌'}")
     lines.append(f"ZERNIO_API_KEY: {'✅' if ZERNIO_API_KEY else '❌'}")
+    lines.append(f"ZERNIO_API_KEY_2: {'✅' if len(ZERNIO_API_KEYS) > 1 else '❌'}")
     lines.append(f"TELEGRAM_TOKEN: {'✅' if TELEGRAM_TOKEN else '❌'}")
     lines.append(f"TELEGRAM_API_ID: {'✅' if TELEGRAM_API_ID else '❌'}")
     lines.append(f"TELEGRAM_API_HASH: {'✅' if TELEGRAM_API_HASH else '❌'}")
@@ -95,38 +97,40 @@ def cmd_status(message):
 def cmd_help(message):
     bot.send_message(message.chat.id, """📱 راهنما:
 
-1️⃣ عکس یا ویدیو بفرست (یا چند عکس برای اسلایدی)
-2️⃣ /done بزن وقتی فایل‌ها تموم شد
-3️⃣ نوع پست، پیج، کپشن، زمان رو انتخاب کن
+1️⃣ عکس یا ویدیو بفرست (یا چند فایل برای اسلایدی)
+2️⃣ /done بزن وقتی ارسال فایل‌ها تموم شد
+3️⃣ نوع محتوا (پست، استوری یا ترایال)، پیج، کپشن و زمان رو انتخاب کن
 4️⃣ تایید!
 
 ❓ اکانت جدید؟ از پنل مدیریت وصلش کن، ربات خودش نشون میده.""")
 
 
-def start_collection(user_id, post_type=None):
-    user_data[user_id] = {'files': []}
-    if post_type:
-        user_data[user_id]['post_type'] = post_type
-    bot.send_message(user_id, "📎 عکس یا ویدیو بفرست:\n\n💡 چند فایل پشت هم بفرست.\nوقتی تموم شد /done بزن")
+def start_collection(user_id):
+    with user_data_lock:
+        user_data[user_id] = {'files': []}
+    bot.send_message(
+        user_id,
+        "📎 عکس یا ویدیو بفرست:\n\n💡 چند فایل پشت هم بفرست.\n"
+        "وقتی ارسال فایل‌ها تموم شد /done بزن تا نوع محتوا رو انتخاب کنی."
+    )
 
 
 @bot.message_handler(commands=['schedule_post'])
 def cmd_schedule(message):
     if not check_access(message):
         return
-    start_collection(message.chat.id, 'feed')
+    start_collection(message.chat.id)
 
 
-@bot.callback_query_handler(func=lambda c: c.data in ('menu_feed', 'menu_story', 'menu_list', 'menu_cancel'))
+@bot.callback_query_handler(func=lambda c: c.data in (
+    'menu_schedule', 'menu_feed', 'menu_story', 'menu_list', 'menu_cancel'
+))
 def cb_menu(call):
     user_id = call.message.chat.id
     try:
-        if call.data == 'menu_feed':
+        if call.data in ('menu_schedule', 'menu_feed', 'menu_story'):
             bot.delete_message(user_id, call.message.message_id)
-            start_collection(user_id, 'feed')
-        elif call.data == 'menu_story':
-            bot.delete_message(user_id, call.message.message_id)
-            start_collection(user_id, 'story')
+            start_collection(user_id)
         elif call.data == 'menu_list':
             bot.delete_message(user_id, call.message.message_id)
             cmd_list(call.message)
@@ -141,16 +145,11 @@ def cb_menu(call):
 
 # ─── جمع‌آوری فایل‌ها ───
 
-media_group_timers = {}
-
 @bot.message_handler(content_types=['photo', 'video', 'document'])
 def collect_media(message):
     if not check_access(message):
         return
     user_id = message.chat.id
-
-    if user_id not in user_data or 'files' not in user_data.get(user_id, {}):
-        user_data[user_id] = {'files': []}
 
     file_id = None
     media_type = "image"
@@ -169,62 +168,67 @@ def collect_media(message):
     if not file_id:
         return
 
-    user_data[user_id]['files'].append({'file_id': file_id, 'type': media_type})
-    count = len(user_data[user_id]['files'])
-
-    # اگه media group هست، صبر کن تا همه برسن
-    group_id = message.media_group_id
-    if group_id:
-        if user_id in media_group_timers:
-            media_group_timers[user_id].cancel()
-        timer = threading.Timer(2.0, _group_done, args=[user_id, count])
-        media_group_timers[user_id] = timer
-        timer.start()
-        return
-
-    if user_data[user_id].get('post_type'):
-        if count == 1:
-            bot.send_message(user_id, "✅ دریافت شد!\n\n📎 فایل‌های بیشتری بفرست یا /done بزن")
+    with user_data_lock:
+        if user_id not in user_data or 'files' not in user_data[user_id]:
+            user_data[user_id] = {'files': []}
+        data = user_data[user_id]
+        if data.get('collection_complete'):
+            collection_complete = True
         else:
-            bot.send_message(user_id, f"✅ {count} فایل دریافت شد\n\n📎 بیشتر بفرست یا /done بزن")
-    elif count == 1:
-        ask_content_type(user_id)
-    else:
-        pass
-
-
-def _group_done(user_id, count):
-    data = user_data.get(user_id, {})
-    if not data.get('post_type'):
-        ask_content_type(user_id)
-    else:
-        bot.send_message(user_id, f"✅ {count} فایل دریافت شد\n\n📎 بیشتر بفرست یا /done بزن")
+            collection_complete = False
+            files = data['files']
+            if any(item['message_id'] == message.message_id for item in files):
+                return
+            files.append({
+                'file_id': file_id,
+                'type': media_type,
+                'message_id': message.message_id,
+            })
+    if collection_complete:
+        bot.send_message(
+            user_id,
+            "دریافت فایل این محتوا تمام شده؛ برای مورد جدید از منوی زمان‌بندی محتوا شروع کن."
+        )
 
 
 def ask_content_type(user_id):
     markup = types.InlineKeyboardMarkup()
     markup.add(
         types.InlineKeyboardButton("📱 پست", callback_data="vtype_feed"),
-        types.InlineKeyboardButton("📷 استوری", callback_data="vtype_story")
+        types.InlineKeyboardButton("📷 استوری", callback_data="vtype_story"),
+        types.InlineKeyboardButton("⚡ ترایال", callback_data="vtype_trial")
     )
-    bot.send_message(user_id, "این محتوا برای کجاست؟", reply_markup=markup)
+    bot.send_message(user_id, "نوع محتوا رو انتخاب کن:", reply_markup=markup)
 
 
 @bot.message_handler(commands=['done'])
 def cmd_done(message):
     user_id = message.chat.id
-    data = user_data.get(user_id, {})
-    files = data.get('files', [])
+    with user_data_lock:
+        data = user_data.get(user_id, {})
+        files = data.get('files', [])
 
-    if not files:
+        if not files:
+            file_count = 0
+            should_prompt = False
+            should_continue = False
+        else:
+            data['collection_complete'] = True
+            file_count = len(files)
+            should_prompt = not data.get('post_type') and not data.get('content_type_prompted')
+            should_continue = bool(data.get('post_type'))
+            if should_prompt:
+                data['content_type_prompted'] = True
+
+    if not file_count:
         bot.send_message(user_id, "هنوز فایلی نفرستادی! اول عکس یا ویدیو بفرست.")
-        return
-
-    if not data.get('post_type'):
+    elif should_prompt:
+        bot.send_message(user_id, f"✅ {file_count} فایل دریافت شد.")
         ask_content_type(user_id)
-        return
-
-    continue_after_type(user_id)
+    elif should_continue:
+        continue_after_type(user_id)
+    else:
+        bot.send_message(user_id, "نوع محتوا رو از دکمه‌های پیام قبلی انتخاب کن.")
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith('vtype_'))
@@ -232,15 +236,35 @@ def cb_video_type(call):
     try:
         user_id = call.message.chat.id
         vtype = call.data.replace('vtype_', '')
-        user_data.setdefault(user_id, {'files': []})
-        user_data[user_id]['post_type'] = vtype
+        if vtype not in ('feed', 'story', 'trial'):
+            bot.answer_callback_query(call.id, "نوع محتوا نامعتبر است.", show_alert=True)
+            return
+        with user_data_lock:
+            data = user_data.get(user_id, {})
+            if not data.get('files') or not data.get('collection_complete'):
+                error = "اول فایل بفرست و /done بزن."
+            elif not data.get('content_type_prompted'):
+                error = "برای انتخاب نوع محتوا /done بزن."
+            elif data.get('post_type'):
+                error = "نوع محتوا قبلاً انتخاب شده است."
+            elif vtype == 'trial' and (
+                len(data['files']) != 1 or data['files'][0]['type'] != 'video'
+            ):
+                error = "ترایال فقط با یک ویدیوی تکی قابل زمان‌بندی است."
+            else:
+                error = None
+                data['post_type'] = vtype
+        if error:
+            bot.answer_callback_query(call.id, error, show_alert=True)
+            return
         bot.delete_message(user_id, call.message.message_id)
         bot.send_message(
             user_id,
-            "✅ نوع محتوا انتخاب شد: " + ("استوری" if vtype == "story" else "پست") +
-            "\\n\\n📎 فایل‌های بیشتری بفرست یا وقتی تمام شد /done بزن."
+            "✅ نوع محتوا انتخاب شد: " +
+            {"story": "استوری", "trial": "ترایال", "feed": "پست"}[vtype]
         )
         bot.answer_callback_query(call.id)
+        continue_after_type(user_id)
     except Exception as e:
         print(f"[ERROR] cb_video_type: {e}")
         bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
@@ -298,10 +322,13 @@ def show_account_picker(user_id):
         name = acc.get("name") or acc.get("username") or acc.get("_id", "?")
         platform = acc.get("platform", "")
         acc_id = acc.get("_id", "")
-        label = f"📱 {name}"
+        key_index = acc.get("_zernio_key_index", 0)
+        label = f"📱 {name} (زرنیو {key_index + 1})"
         if platform:
             label += f" ({platform})"
-        markup.add(types.InlineKeyboardButton(label, callback_data=f"acc_{acc_id}"))
+        markup.add(types.InlineKeyboardButton(
+            label, callback_data=f"acc_{key_index}_{acc_id}"
+        ))
 
     bot.send_message(user_id, "کدوم پیج؟", reply_markup=markup)
 
@@ -310,8 +337,11 @@ def show_account_picker(user_id):
 def cb_account(call):
     try:
         user_id = call.message.chat.id
-        acc_id = call.data.replace('acc_', '')
+        _, key_index, acc_id = call.data.split('_', 2)
+        key_index = int(key_index)
+        from zernio import ZERNIO_API_KEYS
         user_data[user_id]['account_id'] = acc_id
+        user_data[user_id]['zernio_api_key'] = ZERNIO_API_KEYS[key_index]
         acc_name = acc_id
         if call.message.reply_markup:
             for row in call.message.reply_markup.keyboard:
@@ -455,8 +485,12 @@ def cb_confirm(call):
         account_name = data.get('account_name', '?')
         post_type = data.get('post_type', 'feed')
         cover_file_id = data.get('cover_file_id')
+        zernio_api_key = data.get('zernio_api_key')
 
         # ── آپلود فایل‌ها ──
+        # Telegram updates can be handled concurrently, so append order is not
+        # necessarily the order in which the user sent the media.
+        files = sorted(files, key=lambda f: f['message_id'])
         bot.send_message(user_id, f"⏳ در حال آپلود {len(files)} فایل...")
 
         media_items = []
@@ -488,7 +522,7 @@ def cb_confirm(call):
             for i, item in enumerate(media_items):
                 success, response = schedule_post_on_zernio(
                     '', [item], schedule_iso, account_id,
-                    post_type='story', cover_url=None)
+                    post_type='story', cover_url=None, api_key=zernio_api_key)
                 if success:
                     successes += 1
                 else:
@@ -516,7 +550,8 @@ def cb_confirm(call):
             # پست / ریلز / ترایال
             success, response = schedule_post_on_zernio(
                 caption, media_items, schedule_iso, account_id,
-                post_type=post_type, cover_url=cover_url)
+                post_type=post_type, cover_url=cover_url,
+                api_key=zernio_api_key)
 
             if success:
                 post_id = post.get('id', '?') if post else '?'
