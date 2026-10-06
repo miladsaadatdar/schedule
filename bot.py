@@ -1,17 +1,6 @@
+import mimetypes
 import os
-import sys
-import subprocess
 import threading
-
-# نصب pyrogram در صورت نبود
-try:
-    import pyrogram
-    print(f"[STARTUP] pyrogram OK: {pyrogram.__version__}")
-except ImportError:
-    print("[STARTUP] installing pyrofork...")
-    r = subprocess.run([sys.executable, "-m", "pip", "install", "pyrofork"],
-                       capture_output=True, text=True, timeout=120)
-    print(f"[STARTUP] pip: exit={r.returncode} {r.stdout[-200:]} {r.stderr[-200:]}")
 
 import telebot
 from telebot import types
@@ -216,17 +205,31 @@ def collect_media(message):
 
     file_id = None
     media_type = "image"
+    mime_type = None
+    file_name = None
 
     if message.photo:
         file_id = message.photo[-1].file_id
         media_type = "image"
+        mime_type = "image/jpeg"
     elif message.video:
         file_id = message.video.file_id
         media_type = "video"
+        mime_type = getattr(message.video, "mime_type", None) or "video/mp4"
+        file_name = getattr(message.video, "file_name", None)
     elif message.document:
         file_id = message.document.file_id
-        mime = message.document.mime_type or ""
-        media_type = "video" if "video" in mime else "image"
+        mime_type = (message.document.mime_type or "").split(";", 1)[0].strip().lower()
+        file_name = message.document.file_name or ""
+        if not mime_type or mime_type == "application/octet-stream":
+            mime_type = mimetypes.guess_type(file_name)[0] or ""
+        if mime_type.startswith("video/"):
+            media_type = "video"
+        elif mime_type.startswith("image/"):
+            media_type = "image"
+        else:
+            bot.send_message(user_id, "❌ نوع فایل پشتیبانی نمی‌شود؛ لطفاً عکس یا ویدیو ارسال کنید.")
+            return
 
     if not file_id:
         return
@@ -245,6 +248,8 @@ def collect_media(message):
             files.append({
                 'file_id': file_id,
                 'type': media_type,
+                'mime_type': mime_type,
+                'file_name': file_name,
                 'message_id': message.message_id,
             })
             _cancel_media_feedback_locked(user_id)
@@ -586,10 +591,13 @@ def cb_confirm(call):
 
         media_items = []
         for i, f in enumerate(files):
-            url, err = upload_media(bot, f['file_id'], f['type'])
+            url, err = upload_media(
+                bot, f['file_id'], f['type'],
+                mime_type=f.get('mime_type'), file_name=f.get('file_name'))
             if not url:
                 print(f"[confirm] upload {i+1} failed: {err}")
-                bot.send_message(user_id, f"❌ آپلود فایل {i+1} مشکل داشت! دوباره تلاش کن.")
+                bot.send_message(
+                    user_id, f"❌ آپلود فایل {i+1} انجام نشد.\n\n{err}")
                 return
             media_items.append({"type": f['type'], "url": url})
             print(f"[confirm] file {i+1}/{len(files)} uploaded")
@@ -600,6 +608,8 @@ def cb_confirm(call):
             cover_url, err = upload_media(bot, cover_file_id, "image")
             if not cover_url:
                 print(f"[confirm] cover upload failed: {err}")
+                bot.send_message(user_id, f"❌ آپلود کاور انجام نشد.\n\n{err}")
+                return
 
         bot.send_message(user_id, "⏳ در حال زمان‌بندی...")
 

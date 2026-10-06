@@ -27,6 +27,8 @@ cp .env.example .env
 و اطلاعات زیر رو وارد کن:
 ```
 TELEGRAM_TOKEN=توکن تلگرام
+TELEGRAM_API_ID=شناسه API تلگرام (برای فایل‌های بزرگ)
+TELEGRAM_API_HASH=هش API تلگرام (برای فایل‌های بزرگ)
 SUPABASE_URL=آدرس سوپابیس
 SUPABASE_KEY=کلید سوپابیس
 ZERNIO_API_KEY=کلید زرنیو
@@ -67,6 +69,8 @@ python bot.py
 4. GitHub repo رو متصل کن
 5. Variables زیر رو اضافه کن:
    - TELEGRAM_TOKEN
+   - TELEGRAM_API_ID
+   - TELEGRAM_API_HASH
    - SUPABASE_URL
    - SUPABASE_KEY
    - ZERNIO_API_KEY
@@ -74,6 +78,8 @@ python bot.py
    - ZERNIO_PAGE_ID
 
 در Railway از بخش **Variables**، متغیر `ZERNIO_API_KEY_2` را بساز و کلید حساب دوم را به‌عنوان مقدار آن قرار بده. بعد از ذخیره، سرویس را دوباره Deploy کن. کلید را در گفتگو یا کد قرار نده.
+
+برای دانلود فایل‌هایی که از محدودیت Bot API تلگرام بزرگ‌تر هستند، `TELEGRAM_API_ID` و `TELEGRAM_API_HASH` را از [my.telegram.org](https://my.telegram.org) دریافت و در Railway تنظیم کنید. بدون این دو مقدار، ربات علت شکست دانلود فایل بزرگ را اعلام می‌کند.
 
 ## License
 
