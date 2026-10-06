@@ -1,5 +1,8 @@
+import html
+import json
 import mimetypes
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -69,6 +72,84 @@ def _safe_log_text(text):
         if secret:
             text = text.replace(secret, "[REDACTED]")
     return text[:200]
+
+
+def _sanitize_supabase_detail(text):
+    text = html.unescape(str(text))
+    text = re.sub(r"<[^>]*>", " ", text)
+    text = re.sub(r"https?://\S+", "[نشانی حذف شد]", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bBearer\s+\S+", "Bearer [حذف شد]", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
+        "[توکن حذف شد]",
+        text,
+    )
+    text = re.sub(r"""(['"]).*?\1""", "[مقدار حذف شد]", text)
+    text = re.sub(r"\b(?:[A-Za-z0-9_.-]+/)+[^\s,;]+", "[مسیر حذف شد]", text)
+    text = re.sub(
+        r"\b[\w.-]+\.(?:jpe?g|png|gif|webp|heic|mp4|mov|m4v|webm|avi)\b",
+        "[نام فایل حذف شد]",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", "[ایمیل حذف شد]", text)
+    text = re.sub(r"\b[A-Za-z0-9_-]{40,}\b", "[مقدار حذف شد]", text)
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+    return " ".join(_safe_log_text(text).split())[:160]
+
+
+def _supabase_error_detail(response):
+    body = getattr(response, "text", "") or ""
+    payload = None
+    try:
+        payload = json.loads(body)
+    except (TypeError, ValueError):
+        pass
+
+    code = ""
+    message = ""
+    if isinstance(payload, dict):
+        code_value = payload.get("code") or payload.get("error") or payload.get("statusCode")
+        message_value = payload.get("message") or payload.get("msg")
+        if isinstance(code_value, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,49}", code_value):
+            code = code_value
+        if isinstance(message_value, str):
+            message = _sanitize_supabase_detail(message_value)
+        if not code and isinstance(payload.get("error"), dict):
+            error_payload = payload["error"]
+            nested_code = error_payload.get("code")
+            nested_message = error_payload.get("message")
+            if isinstance(nested_code, str) and re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9_.-]{0,49}", nested_code
+            ):
+                code = nested_code
+            if not message and isinstance(nested_message, str):
+                message = _sanitize_supabase_detail(nested_message)
+    elif body and not body.lstrip().startswith("<"):
+        message = _sanitize_supabase_detail(body)
+
+    known_reasons = {
+        "accessdenied": "مجوز نوشتن در Storage برای این کلید وجود ندارد.",
+        "bucketnotfound": "bucket با نام media در Supabase پیدا نشد.",
+        "duplicate": "فایل هم‌نام از قبل در Storage وجود دارد.",
+        "entitytoolarge": "حجم فایل از محدودیت Storage این پروژه بیشتر است.",
+        "forbidden": "مجوز نوشتن در Storage برای این کلید وجود ندارد.",
+        "invalidbucketname": "نام bucket در Supabase معتبر نیست.",
+        "invalidjwt": "کلید احراز هویت Supabase معتبر نیست.",
+        "invalidkey": "مسیر یا نام فایل برای Storage معتبر نیست.",
+        "invalidmimetype": "نوع فایل ارسالی برای Storage مجاز نیست.",
+        "nosuchbucket": "bucket با نام media در Supabase پیدا نشد.",
+        "payloadtoolarge": "حجم فایل از محدودیت Storage این پروژه بیشتر است.",
+        "unauthorized": "کلید Supabase مجوز آپلود ندارد.",
+    }
+    reason = known_reasons.get(code.lower().replace("_", "").replace("-", ""))
+    if reason:
+        return f"{code}: {reason}"
+    if code and message:
+        return f"{code}: {message}"
+    if code:
+        return code
+    return message
 
 
 def _download_from_telegram(bot, file_id, suffix):
@@ -197,7 +278,11 @@ def upload_media(bot, file_id, media_type="image", mime_type=None, file_name=Non
             data=data,
             timeout=180,
         )
-        print(f"[upload] HTTP {resp.status_code}: {_safe_log_text(resp.text)}")
+        response_detail = _supabase_error_detail(resp)
+        print(
+            f"[upload] HTTP {resp.status_code}"
+            + (f": {response_detail}" if response_detail else "")
+        )
         if resp.status_code in (200, 201):
             return f"{SUPABASE_URL}/storage/v1/object/public/media/{name}", ""
         if resp.status_code in (401, 403):
@@ -214,6 +299,11 @@ def upload_media(bot, file_id, media_type="image", mime_type=None, file_name=Non
             return "", "Storage bucket با نام media در Supabase پیدا نشد (HTTP 404)."
         if resp.status_code == 429:
             return "", "Supabase موقتاً درخواست‌های آپلود را محدود کرده است (HTTP 429)؛ کمی بعد دوباره تلاش کنید."
+        if response_detail:
+            return "", (
+                f"Supabase آپلود را نپذیرفت (HTTP {resp.status_code}؛ "
+                f"{response_detail})؛ تنظیمات و وضعیت Storage را بررسی کنید."
+            )
         return "", f"Supabase آپلود را نپذیرفت (HTTP {resp.status_code})؛ تنظیمات و وضعیت Storage را بررسی کنید."
     except requests.Timeout:
         print("[upload] Supabase request timed out")

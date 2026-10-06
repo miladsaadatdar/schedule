@@ -58,6 +58,10 @@ class MediaUploadTests(unittest.TestCase):
             post.call_args.kwargs["headers"]["Authorization"],
             "Bearer supabase-secret",
         )
+        self.assertEqual(
+            post.call_args.kwargs["headers"]["Authorization"],
+            f"Bearer {zernio.SUPABASE_KEY}",
+        )
         run.assert_not_called()
 
     @patch("zernio.requests.post")
@@ -176,6 +180,62 @@ class MediaUploadTests(unittest.TestCase):
                 self.assertIn(expected, error)
                 self.assertNotIn("supabase-secret", output.getvalue())
                 self.assertLess(len(output.getvalue()), 400)
+
+    @patch("zernio.requests.post")
+    def test_supabase_bad_request_shows_known_storage_reason(self, post):
+        post.return_value = successful_response(
+            400,
+            '{"statusCode":"400","error":"InvalidMimeType",'
+            '"message":"Invalid MIME type: image/gif"}',
+        )
+
+        url, error = zernio.upload_media(FakeBot(), "file-id")
+
+        self.assertEqual(url, "")
+        self.assertIn("HTTP 400", error)
+        self.assertIn("InvalidMimeType", error)
+        self.assertIn("نوع فایل ارسالی برای Storage مجاز نیست", error)
+
+    @patch("zernio.requests.post")
+    def test_unknown_supabase_error_is_sanitized_before_user_message_and_logging(
+        self, post
+    ):
+        post.return_value = successful_response(
+            400,
+            '{"error":"StorageError","message":"Policy denied for \'private-name.jpg\'; '
+            'users/alice/private-name.jpg; private-name.jpg; '
+            'https://storage.example/object?token=secret; Bearer supabase-secret"}',
+        )
+        output = io.StringIO()
+
+        with contextlib.redirect_stdout(output):
+            url, error = zernio.upload_media(FakeBot(), "file-id")
+
+        self.assertEqual(url, "")
+        self.assertIn("StorageError", error)
+        self.assertIn("Policy denied", error)
+        self.assertNotIn("private-name.jpg", error)
+        self.assertNotIn("users/alice", error)
+        self.assertNotIn("storage.example", error)
+        self.assertNotIn("supabase-secret", error)
+        self.assertNotIn("private-name.jpg", output.getvalue())
+        self.assertNotIn("users/alice", output.getvalue())
+        self.assertNotIn("supabase-secret", output.getvalue())
+        self.assertLess(len(error), 300)
+
+    @patch("zernio.requests.post")
+    def test_malformed_html_error_body_is_not_returned_or_logged(self, post):
+        post.return_value = successful_response(400, "<html>" + ("secret " * 500))
+        output = io.StringIO()
+
+        with contextlib.redirect_stdout(output):
+            url, error = zernio.upload_media(FakeBot(), "file-id")
+
+        self.assertEqual(url, "")
+        self.assertNotIn("<html>", error)
+        self.assertNotIn("secret", error)
+        self.assertNotIn("<html>", output.getvalue())
+        self.assertLess(len(output.getvalue()), 300)
 
     @patch("zernio.requests.post", side_effect=requests.ConnectionError("offline"))
     def test_supabase_network_failure_has_safe_actionable_message(self, post):
