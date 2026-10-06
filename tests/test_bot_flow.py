@@ -65,13 +65,13 @@ class BotFlowTests(unittest.TestCase):
         bot.bot.cleared_chats.clear()
         bot.bot.sent_messages.clear()
 
-    def message(self, user_id, text=None, photo=None):
+    def message(self, user_id, text=None, photo=None, video=None, document=None):
         return python_types.SimpleNamespace(
             chat=python_types.SimpleNamespace(id=user_id),
             text=text,
             photo=photo,
-            video=None,
-            document=None,
+            video=video,
+            document=document,
             message_id=1,
         )
 
@@ -161,6 +161,65 @@ class BotFlowTests(unittest.TestCase):
 
         self.assertEqual(bot.user_data[user_id]["files"], existing)
         self.assertIn("دریافت فایل این محتوا تمام شده", bot.bot.sent_messages[-1][1])
+
+    def test_document_mime_and_filename_are_preserved_for_upload(self):
+        user_id = 123
+        bot.user_data[user_id] = {"files": []}
+        document = python_types.SimpleNamespace(
+            file_id="document-id",
+            mime_type="application/octet-stream",
+            file_name="clip.mp4",
+        )
+
+        bot.collect_media(self.message(user_id, document=document))
+
+        self.assertEqual(bot.user_data[user_id]["files"][0], {
+            "file_id": "document-id",
+            "type": "video",
+            "mime_type": "video/mp4",
+            "file_name": "clip.mp4",
+            "message_id": 1,
+        })
+        bot._cancel_media_feedback_locked(user_id)
+
+    def test_unsupported_document_is_rejected(self):
+        user_id = 123
+        bot.user_data[user_id] = {"files": []}
+        document = python_types.SimpleNamespace(
+            file_id="document-id",
+            mime_type="application/pdf",
+            file_name="notes.pdf",
+        )
+
+        bot.collect_media(self.message(user_id, document=document))
+
+        self.assertEqual(bot.user_data[user_id]["files"], [])
+        self.assertIn("پشتیبانی نمی‌شود", bot.bot.sent_messages[-1][1])
+
+    def test_upload_error_is_shown_to_user(self):
+        user_id = 123
+        bot.user_data[user_id] = {
+            "files": [{
+                "file_id": "video-id",
+                "type": "video",
+                "mime_type": "video/mp4",
+                "file_name": "clip.mp4",
+                "message_id": 1,
+            }]
+        }
+        call = python_types.SimpleNamespace(
+            message=python_types.SimpleNamespace(
+                chat=python_types.SimpleNamespace(id=user_id), message_id=55
+            )
+        )
+
+        with patch.object(bot, "upload_media", return_value=("", "Safe actionable reason")) as upload:
+            bot.cb_confirm(call)
+
+        upload.assert_called_once_with(
+            bot.bot, "video-id", "video", mime_type="video/mp4", file_name="clip.mp4"
+        )
+        self.assertIn("Safe actionable reason", bot.bot.sent_messages[-1][1])
 
 
 if __name__ == "__main__":
