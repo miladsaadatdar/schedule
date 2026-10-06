@@ -64,6 +64,7 @@ def main_menu():
 def cmd_start(message):
     if not check_access(message):
         return
+    clear_user_flow(message.chat.id)
     bot.send_message(message.chat.id, f"""سلام {message.from_user.first_name}!
 
 من ربات زمان‌بندی محتوای اینستاگرام هستم.
@@ -107,8 +108,8 @@ def cmd_help(message):
 
 
 def start_collection(user_id):
+    clear_user_flow(user_id)
     with user_data_lock:
-        _cancel_media_feedback_locked(user_id)
         user_data[user_id] = {'files': []}
     bot.send_message(
         user_id,
@@ -122,6 +123,14 @@ def cmd_schedule(message):
     if not check_access(message):
         return
     start_collection(message.chat.id)
+
+
+@bot.message_handler(commands=['cancel'])
+def cmd_cancel_flow(message):
+    if not check_access(message):
+        return
+    clear_user_flow(message.chat.id)
+    bot.send_message(message.chat.id, "❌ فرایند فعلی لغو شد.", reply_markup=main_menu())
 
 
 @bot.callback_query_handler(func=lambda c: c.data in (
@@ -151,6 +160,33 @@ def _cancel_media_feedback_locked(user_id):
     pending = media_feedback_timers.pop(user_id, None)
     if pending:
         pending[1].cancel()
+
+
+def clear_user_flow(user_id, expected_data=None):
+    with user_data_lock:
+        if expected_data is not None and user_data.get(user_id) is not expected_data:
+            return
+        _cancel_media_feedback_locked(user_id)
+        user_data.pop(user_id, None)
+        bot.clear_step_handler_by_chat_id(user_id)
+
+
+def _flow_command(message):
+    if not message.text:
+        return None
+    parts = message.text.strip().split(maxsplit=1)
+    if not parts:
+        return None
+    command = parts[0].split("@", 1)[0]
+    if command == "/start":
+        cmd_start(message)
+    elif command == "/schedule_post":
+        cmd_schedule(message)
+    elif command == "/cancel":
+        cmd_cancel_flow(message)
+    else:
+        return None
+    return command
 
 
 def _send_media_feedback(user_id, token):
@@ -324,7 +360,10 @@ def show_cover_or_account(user_id):
     post_type = user_data[user_id].get('post_type', 'feed')
 
     if has_video and post_type != 'story':
-        msg = bot.send_message(user_id, "📸 عکس کاور (thumbnail) بفرست:\n\n/skip اگه نمی‌خوای")
+        msg = bot.send_message(
+            user_id,
+            "📸 عکس کاور (thumbnail) اختیاری است؛ عکس بفرست یا /skip یا /done بزن:"
+        )
         bot.register_next_step_handler(msg, step_cover)
     else:
         show_account_picker(user_id)
@@ -333,15 +372,23 @@ def show_cover_or_account(user_id):
 def step_cover(message):
     user_id = message.chat.id
 
-    if message.text and message.text.strip() == "/skip":
-        user_data[user_id]['cover_file_id'] = None
-    elif message.photo:
-        user_data[user_id]['cover_file_id'] = message.photo[-1].file_id
-    else:
-        msg = bot.send_message(user_id, "عکس بفرست یا /skip بزن:")
-        bot.register_next_step_handler(msg, step_cover)
+    if _flow_command(message):
         return
 
+    with user_data_lock:
+        data = user_data.get(user_id)
+        if not data or not data.get('files') or not data.get('post_type'):
+            return
+        if message.text and message.text.strip() in ("/skip", "/done"):
+            data['cover_file_id'] = None
+        elif message.photo:
+            data['cover_file_id'] = message.photo[-1].file_id
+        else:
+            msg = bot.send_message(user_id, "عکس بفرست یا /skip یا /done بزن:")
+            bot.register_next_step_handler(msg, step_cover)
+            return
+
+    bot.clear_step_handler_by_chat_id(user_id)
     show_account_picker(user_id)
 
 
@@ -399,6 +446,13 @@ def cb_account(call):
 
 def step_caption(message):
     user_id = message.chat.id
+    if _flow_command(message):
+        return
+    parts = message.text.strip().split(maxsplit=1) if message.text else []
+    if parts and parts[0].split("@", 1)[0] == "/done":
+        msg = bot.send_message(user_id, "در مرحله نوشتن کپشن هستی؛ متن کپشن را بفرست.")
+        bot.register_next_step_handler(msg, step_caption)
+        return
     user_data[user_id]['caption'] = message.text
     show_publish_picker(user_id)
 
@@ -505,7 +559,8 @@ def show_confirm(user_id):
 def cb_confirm(call):
     try:
         user_id = call.message.chat.id
-        data = user_data.get(user_id, {})
+        flow_data = user_data.get(user_id)
+        data = flow_data or {}
 
         bot.delete_message(user_id, call.message.message_id)
 
@@ -600,7 +655,8 @@ def cb_confirm(call):
                 print(f"[ERROR] schedule failed: {response}")
                 bot.send_message(user_id, "⚠️ مشکل در زمان‌بندی! دوباره تلاش کن.")
 
-        user_data.pop(user_id, None)
+        if flow_data is not None:
+            clear_user_flow(user_id, expected_data=flow_data)
 
     except Exception as e:
         print(f"[ERROR] cb_confirm: {e}")
@@ -611,7 +667,7 @@ def cb_confirm(call):
 
 @bot.callback_query_handler(func=lambda c: c.data == "confirm_no")
 def cb_cancel(call):
-    user_data.pop(call.message.chat.id, None)
+    clear_user_flow(call.message.chat.id)
     bot.delete_message(call.message.chat.id, call.message.message_id)
     bot.send_message(call.message.chat.id, "❌ لغو شد!")
 
