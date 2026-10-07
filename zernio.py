@@ -10,6 +10,7 @@ import time
 import uuid
 
 import requests
+import boto3
 
 ZERNIO_API_KEY = os.getenv("ZERNIO_API_KEY")
 ZERNIO_API_KEYS = [
@@ -18,11 +19,30 @@ ZERNIO_API_KEYS = [
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+R2_ACCOUNT_ID = os.getenv("R2_ACCOUNT_ID")
+R2_BUCKET = os.getenv("R2_BUCKET")
+R2_ACCESS_KEY_ID = os.getenv("R2_ACCESS_KEY_ID")
+R2_SECRET_ACCESS_KEY = os.getenv("R2_SECRET_ACCESS_KEY")
+R2_PUBLIC_URL = os.getenv("R2_PUBLIC_URL")
 TELEGRAM_API_ID = os.getenv("TELEGRAM_API_ID")
 TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH")
 
-BOT_VERSION = "v10"
-print(f"[STARTUP {BOT_VERSION}] SUPABASE={'OK' if SUPABASE_URL else 'NO'} API_ID={'OK' if TELEGRAM_API_ID else 'NO'}")
+BOT_VERSION = "v11"
+R2_CONFIG_VALUES = (
+    R2_ACCOUNT_ID,
+    R2_BUCKET,
+    R2_ACCESS_KEY_ID,
+    R2_SECRET_ACCESS_KEY,
+    R2_PUBLIC_URL,
+)
+R2_STORAGE_CONFIGURED = all(R2_CONFIG_VALUES)
+R2_STORAGE_PARTIAL = any(R2_CONFIG_VALUES) and not R2_STORAGE_CONFIGURED
+print(
+    f"[STARTUP {BOT_VERSION}] STORAGE="
+    f"{'R2' if R2_STORAGE_CONFIGURED else 'SUPABASE'} "
+    f"R2_CONFIG={'OK' if R2_STORAGE_CONFIGURED else 'PARTIAL' if R2_STORAGE_PARTIAL else 'NO'} "
+    f"API_ID={'OK' if TELEGRAM_API_ID else 'NO'}"
+)
 
 
 def get_zernio_accounts():
@@ -67,7 +87,7 @@ def _is_telegram_file_too_big(error):
 def _safe_log_text(text):
     for secret in (
         SUPABASE_KEY, TELEGRAM_TOKEN, TELEGRAM_API_ID, TELEGRAM_API_HASH,
-        *ZERNIO_API_KEYS,
+        R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, *ZERNIO_API_KEYS,
     ):
         if secret:
             text = text.replace(secret, "[REDACTED]")
@@ -253,19 +273,83 @@ def _media_content_type(media_type, mime_type, file_name):
     return content_type, extension
 
 
+def _r2_public_object_url(key):
+    from urllib.parse import quote, urlsplit
+
+    base_url = (R2_PUBLIC_URL or "").strip().rstrip("/")
+    try:
+        parsed = urlsplit(base_url)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+        ):
+            return None
+    except ValueError:
+        return None
+    return f"{base_url}/{quote(key, safe='/')}"
+
+
+def _upload_to_r2(data, key, content_type):
+    public_url = _r2_public_object_url(key)
+    if not public_url:
+        return "", (
+            "R2_PUBLIC_URL باید نشانی HTTPS دامنه عمومی bucket باشد؛ "
+            "دسترسی عمومی R2 را فعال کنید."
+        )
+
+    try:
+        client = boto3.client(
+            "s3",
+            endpoint_url=f"https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com",
+            aws_access_key_id=R2_ACCESS_KEY_ID,
+            aws_secret_access_key=R2_SECRET_ACCESS_KEY,
+            region_name="auto",
+        )
+        client.put_object(
+            Bucket=R2_BUCKET,
+            Key=key,
+            Body=data,
+            ContentType=content_type,
+        )
+        return public_url, ""
+    except Exception as e:
+        print(f"[upload] Cloudflare R2 request failed: {type(e).__name__}")
+        return "", (
+            "آپلود به Cloudflare R2 ناموفق شد؛ Account ID، نام bucket، "
+            "کلید دسترسی و مجوز نوشتن R2 را بررسی کنید."
+        )
+
+
 def upload_media(bot, file_id, media_type="image", mime_type=None, file_name=None):
     ct, ext = _media_content_type(media_type, mime_type, file_name)
     if not ct:
         return "", "نوع فایل پشتیبانی نمی‌شود؛ فقط عکس یا ویدیوی معتبر ارسال کنید."
 
-    if not SUPABASE_URL or not SUPABASE_KEY:
+    if R2_STORAGE_PARTIAL:
+        return "", (
+            "تنظیمات Cloudflare R2 کامل نیست؛ R2_ACCOUNT_ID، R2_BUCKET، "
+            "R2_ACCESS_KEY_ID، R2_SECRET_ACCESS_KEY و R2_PUBLIC_URL را بررسی کنید."
+        )
+    if not R2_STORAGE_CONFIGURED and (not SUPABASE_URL or not SUPABASE_KEY):
         return "", "تنظیمات SUPABASE_URL یا SUPABASE_KEY در Railway کامل نیست."
+    if R2_STORAGE_CONFIGURED and not _r2_public_object_url("media/config-check"):
+        return "", (
+            "R2_PUBLIC_URL باید نشانی HTTPS دامنه عمومی bucket باشد؛ "
+            "دسترسی عمومی R2 را فعال کنید."
+        )
 
     data, err = _download_from_telegram(bot, file_id, f".{ext}")
     if not data:
         return "", err or "دانلود نشد"
 
     name = f"{int(time.time())}_{uuid.uuid4().hex}.{ext}"
+    if R2_STORAGE_CONFIGURED:
+        return _upload_to_r2(data, f"media/{name}", ct)
+
     try:
         resp = requests.post(
             f"{SUPABASE_URL}/storage/v1/object/media/{name}",
@@ -354,7 +438,10 @@ def schedule_post_on_zernio(caption, media_items, schedule_time_iso, account_id,
         else:
             payload["publishNow"] = True
 
-        print(f"[schedule] payload: {payload}")
+        print(
+            f"[schedule] sending {len(media_items or [])} media item(s); "
+            f"scheduled={'yes' if schedule_time_iso else 'no'}"
+        )
         resp = requests.post(
             "https://api.zernio.com/v1/posts",
             headers={
@@ -364,7 +451,8 @@ def schedule_post_on_zernio(caption, media_items, schedule_time_iso, account_id,
             json=payload,
             timeout=30,
         )
-        print(f"[schedule] {resp.status_code} {resp.text[:300]}")
-        return resp.ok, resp.text[:200]
+        print(f"[schedule] HTTP {resp.status_code}")
+        return resp.ok, f"HTTP {resp.status_code}"
     except Exception as e:
-        return False, str(e)
+        print(f"[schedule] request failed: {type(e).__name__}")
+        return False, "درخواست زمان‌بندی ناموفق شد؛ وضعیت شبکه یا سرویس را بررسی کنید."

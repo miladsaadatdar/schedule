@@ -31,6 +31,13 @@ class MediaUploadTests(unittest.TestCase):
         self.env = (
             patch.object(zernio, "SUPABASE_URL", "https://storage.example"),
             patch.object(zernio, "SUPABASE_KEY", "supabase-secret"),
+            patch.object(zernio, "R2_ACCOUNT_ID", None),
+            patch.object(zernio, "R2_BUCKET", None),
+            patch.object(zernio, "R2_ACCESS_KEY_ID", None),
+            patch.object(zernio, "R2_SECRET_ACCESS_KEY", None),
+            patch.object(zernio, "R2_PUBLIC_URL", None),
+            patch.object(zernio, "R2_STORAGE_CONFIGURED", False),
+            patch.object(zernio, "R2_STORAGE_PARTIAL", False),
             patch.object(zernio, "TELEGRAM_TOKEN", "telegram-secret"),
             patch.object(zernio, "TELEGRAM_API_ID", "1234"),
             patch.object(zernio, "TELEGRAM_API_HASH", "api-hash"),
@@ -63,6 +70,116 @@ class MediaUploadTests(unittest.TestCase):
             f"Bearer {zernio.SUPABASE_KEY}",
         )
         run.assert_not_called()
+
+    @patch("zernio.boto3.client")
+    def test_r2_upload_supports_81mb_video_and_sets_content_type(self, client_factory):
+        video_data = b"x" * (81 * 1024 * 1024)
+        client = client_factory.return_value
+        client.put_object.return_value = {}
+        r2_config = (
+            patch.object(zernio, "R2_ACCOUNT_ID", "account-id"),
+            patch.object(zernio, "R2_BUCKET", "temporary-media"),
+            patch.object(zernio, "R2_ACCESS_KEY_ID", "r2-access-key"),
+            patch.object(zernio, "R2_SECRET_ACCESS_KEY", "r2-secret"),
+            patch.object(zernio, "R2_PUBLIC_URL", "https://pub.example/"),
+            patch.object(zernio, "R2_STORAGE_CONFIGURED", True),
+        )
+        for patcher in r2_config:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        with patch.object(
+            zernio, "_download_from_telegram", return_value=(video_data, "")
+        ):
+            url, error = zernio.upload_media(
+                FakeBot(), "video-id", "video", "video/mp4", "clip.mp4"
+            )
+
+        self.assertEqual(error, "")
+        self.assertTrue(url.startswith("https://pub.example/media/"))
+        kwargs = client.put_object.call_args.kwargs
+        self.assertEqual(kwargs["Bucket"], "temporary-media")
+        self.assertTrue(kwargs["Key"].startswith("media/"))
+        self.assertEqual(kwargs["ContentType"], "video/mp4")
+        self.assertEqual(len(kwargs["Body"]), 81 * 1024 * 1024)
+        client_factory.assert_called_once_with(
+            "s3",
+            endpoint_url="https://account-id.r2.cloudflarestorage.com",
+            aws_access_key_id="r2-access-key",
+            aws_secret_access_key="r2-secret",
+            region_name="auto",
+        )
+
+    def test_partial_r2_configuration_does_not_fall_back_to_supabase(self):
+        with patch.object(zernio, "R2_STORAGE_PARTIAL", True), patch(
+            "zernio.requests.post"
+        ) as post:
+            url, error = zernio.upload_media(FakeBot(), "file-id")
+
+        self.assertEqual(url, "")
+        self.assertIn("تنظیمات Cloudflare R2 کامل نیست", error)
+        post.assert_not_called()
+
+    def test_r2_rejects_non_https_public_url_before_upload(self):
+        with patch.object(zernio, "R2_STORAGE_CONFIGURED", True), patch.object(
+            zernio, "R2_PUBLIC_URL", "http://public.example"
+        ), patch.object(
+            zernio, "_download_from_telegram", return_value=(b"image", "")
+        ) as download, patch("zernio.boto3.client") as client_factory:
+            url, error = zernio.upload_media(FakeBot(), "file-id")
+
+        self.assertEqual(url, "")
+        self.assertIn("R2_PUBLIC_URL", error)
+        download.assert_not_called()
+        client_factory.assert_not_called()
+
+    def test_r2_upload_error_is_actionable_and_does_not_log_exception_details(self):
+        with patch.multiple(
+            zernio,
+            R2_ACCOUNT_ID="account-id",
+            R2_BUCKET="temporary-media",
+            R2_ACCESS_KEY_ID="r2-access-key",
+            R2_SECRET_ACCESS_KEY="r2-secret",
+            R2_PUBLIC_URL="https://pub.example",
+            R2_STORAGE_CONFIGURED=True,
+        ), patch.object(
+            zernio, "_download_from_telegram", return_value=(b"image", "")
+        ), patch("zernio.boto3.client") as client_factory:
+            client_factory.return_value.put_object.side_effect = RuntimeError(
+                "r2-secret https://internal.example/private"
+            )
+            output = io.StringIO()
+
+            with contextlib.redirect_stdout(output):
+                url, error = zernio.upload_media(FakeBot(), "file-id")
+
+        self.assertEqual(url, "")
+        self.assertIn("آپلود به Cloudflare R2 ناموفق شد", error)
+        self.assertNotIn("r2-secret", error)
+        self.assertNotIn("internal.example", output.getvalue())
+        self.assertNotIn("r2-secret", output.getvalue())
+
+    @patch("zernio.requests.post")
+    def test_schedule_logs_do_not_include_media_urls_or_response_body(self, post):
+        media_url = "https://public.example/media/secret-file.mp4"
+        post.return_value = SimpleNamespace(
+            status_code=200, ok=True, text=f'{{"url":"{media_url}"}}'
+        )
+        output = io.StringIO()
+
+        with contextlib.redirect_stdout(output):
+            success, response = zernio.schedule_post_on_zernio(
+                "caption",
+                [{"type": "video", "url": media_url}],
+                "2026-10-14T12:00:00",
+                "account-id",
+                api_key="zernio-secret",
+            )
+
+        self.assertTrue(success)
+        self.assertEqual(response, "HTTP 200")
+        self.assertNotIn(media_url, output.getvalue())
+        self.assertNotIn("zernio-secret", output.getvalue())
 
     @patch("zernio.requests.post")
     @patch("zernio.subprocess.run")
