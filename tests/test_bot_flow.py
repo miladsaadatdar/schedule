@@ -217,7 +217,8 @@ class BotFlowTests(unittest.TestCase):
             bot.cb_confirm(call)
 
         upload.assert_called_once_with(
-            bot.bot, "video-id", "video", mime_type="video/mp4", file_name="clip.mp4"
+            bot.bot, "video-id", "video", mime_type="video/mp4",
+            file_name="clip.mp4", api_key=None,
         )
         self.assertIn("Safe actionable reason", bot.bot.sent_messages[-1][1])
 

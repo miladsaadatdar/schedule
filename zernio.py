@@ -27,7 +27,7 @@ R2_PUBLIC_URL = os.getenv("R2_PUBLIC_URL")
 TELEGRAM_API_ID = os.getenv("TELEGRAM_API_ID")
 TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH")
 
-BOT_VERSION = "v11"
+BOT_VERSION = "v12"
 R2_CONFIG_VALUES = (
     R2_ACCOUNT_ID,
     R2_BUCKET,
@@ -39,7 +39,7 @@ R2_STORAGE_CONFIGURED = all(R2_CONFIG_VALUES)
 R2_STORAGE_PARTIAL = any(R2_CONFIG_VALUES) and not R2_STORAGE_CONFIGURED
 print(
     f"[STARTUP {BOT_VERSION}] STORAGE="
-    f"{'R2' if R2_STORAGE_CONFIGURED else 'SUPABASE'} "
+    f"{'R2' if R2_STORAGE_CONFIGURED else 'ZERNIO' if ZERNIO_API_KEYS else 'SUPABASE'} "
     f"R2_CONFIG={'OK' if R2_STORAGE_CONFIGURED else 'PARTIAL' if R2_STORAGE_PARTIAL else 'NO'} "
     f"API_ID={'OK' if TELEGRAM_API_ID else 'NO'}"
 )
@@ -324,7 +324,82 @@ def _upload_to_r2(data, key, content_type):
         )
 
 
-def upload_media(bot, file_id, media_type="image", mime_type=None, file_name=None):
+def _is_public_https_url(value):
+    from urllib.parse import urlsplit
+
+    try:
+        parsed = urlsplit(value)
+        return (
+            parsed.scheme == "https"
+            and bool(parsed.hostname)
+            and not parsed.username
+            and not parsed.password
+            and not parsed.fragment
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _upload_to_zernio(data, file_name, content_type, api_key):
+    headers = {"Authorization": f"Bearer {api_key}"}
+    try:
+        presign = requests.post(
+            "https://api.zernio.com/v1/media/presign",
+            headers={**headers, "Content-Type": "application/json"},
+            json={
+                "filename": os.path.basename(file_name),
+                "contentType": content_type,
+                "size": len(data),
+            },
+            timeout=30,
+        )
+        if not presign.ok:
+            print(f"[upload] Zernio presign failed: HTTP {presign.status_code}")
+            return "", (
+                f"زرنیو نشانی آپلود رسانه را نساخت (HTTP {presign.status_code})؛ "
+                "کلید API و دسترسی حساب را بررسی کنید."
+            )
+        upload_data = presign.json()
+        upload_url = upload_data.get("uploadUrl")
+        public_url = upload_data.get("publicUrl")
+        if (
+            not isinstance(upload_url, str)
+            or not _is_public_https_url(upload_url)
+            or not isinstance(public_url, str)
+            or not _is_public_https_url(public_url)
+        ):
+            print("[upload] Zernio returned invalid media URLs")
+            return "", "زرنیو نشانی معتبر HTTPS برای آپلود رسانه برنگرداند."
+
+        uploaded = requests.put(
+            upload_url,
+            data=data,
+            headers={"Content-Type": content_type},
+            timeout=300,
+        )
+        if not uploaded.ok:
+            print(f"[upload] Zernio media upload failed: HTTP {uploaded.status_code}")
+            return "", (
+                f"آپلود رسانه به فضای زرنیو ناموفق شد (HTTP {uploaded.status_code})؛ "
+                "کمی بعد دوباره تلاش کنید."
+            )
+        return public_url, ""
+    except requests.Timeout:
+        print("[upload] Zernio media request timed out")
+        return "", "ارتباط برای آپلود رسانه به زرنیو زمان‌بر شد؛ کمی بعد دوباره تلاش کنید."
+    except requests.ConnectionError:
+        print("[upload] could not connect to Zernio media service")
+        return "", "اتصال به سرویس رسانه زرنیو برقرار نشد؛ وضعیت شبکه را بررسی کنید."
+    except requests.RequestException as e:
+        print(f"[upload] Zernio media request failed: {type(e).__name__}")
+        return "", "درخواست آپلود رسانه به زرنیو ناموفق شد؛ کمی بعد دوباره تلاش کنید."
+    except (TypeError, ValueError, AttributeError) as e:
+        print(f"[upload] invalid Zernio media response: {type(e).__name__}")
+        return "", "پاسخ سرویس رسانه زرنیو معتبر نبود؛ لاگ سرویس را بررسی کنید."
+
+
+def upload_media(bot, file_id, media_type="image", mime_type=None, file_name=None,
+                 api_key=None):
     ct, ext = _media_content_type(media_type, mime_type, file_name)
     if not ct:
         return "", "نوع فایل پشتیبانی نمی‌شود؛ فقط عکس یا ویدیوی معتبر ارسال کنید."
@@ -334,7 +409,20 @@ def upload_media(bot, file_id, media_type="image", mime_type=None, file_name=Non
             "تنظیمات Cloudflare R2 کامل نیست؛ R2_ACCOUNT_ID، R2_BUCKET، "
             "R2_ACCESS_KEY_ID، R2_SECRET_ACCESS_KEY و R2_PUBLIC_URL را بررسی کنید."
         )
-    if not R2_STORAGE_CONFIGURED and (not SUPABASE_URL or not SUPABASE_KEY):
+    api_key = api_key or (ZERNIO_API_KEYS[0] if ZERNIO_API_KEYS else None)
+    use_zernio_storage = not R2_STORAGE_CONFIGURED and bool(api_key)
+    use_supabase_storage = (
+        not R2_STORAGE_CONFIGURED
+        and not use_zernio_storage
+        and bool(SUPABASE_URL and SUPABASE_KEY)
+    )
+    if (
+        not R2_STORAGE_CONFIGURED
+        and not use_zernio_storage
+        and not use_supabase_storage
+    ):
+        if not api_key:
+            return "", "تنظیمات ZERNIO_API_KEY در Railway کامل نیست."
         return "", "تنظیمات SUPABASE_URL یا SUPABASE_KEY در Railway کامل نیست."
     if R2_STORAGE_CONFIGURED and not _r2_public_object_url("media/config-check"):
         return "", (
@@ -349,6 +437,8 @@ def upload_media(bot, file_id, media_type="image", mime_type=None, file_name=Non
     name = f"{int(time.time())}_{uuid.uuid4().hex}.{ext}"
     if R2_STORAGE_CONFIGURED:
         return _upload_to_r2(data, f"media/{name}", ct)
+    if use_zernio_storage:
+        return _upload_to_zernio(data, name, ct, api_key)
 
     try:
         resp = requests.post(
