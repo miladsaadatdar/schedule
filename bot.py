@@ -77,6 +77,8 @@ def cmd_status(message):
         lines.append("ذخیره‌سازی رسانه: Cloudflare R2 ✅")
     elif R2_STORAGE_PARTIAL:
         lines.append("تنظیمات Cloudflare R2: ناقص ❌")
+    elif ZERNIO_API_KEYS:
+        lines.append("ذخیره‌سازی رسانه: فضای رسانه زرنیو ✅")
     else:
         lines.append("ذخیره‌سازی رسانه: Supabase")
         lines.append(f"SUPABASE_URL: {'✅' if SUPABASE_URL else '❌'}")
@@ -603,7 +605,8 @@ def cb_confirm(call):
         for i, f in enumerate(files):
             url, err = upload_media(
                 bot, f['file_id'], f['type'],
-                mime_type=f.get('mime_type'), file_name=f.get('file_name'))
+                mime_type=f.get('mime_type'), file_name=f.get('file_name'),
+                api_key=zernio_api_key)
             if not url:
                 print(f"[confirm] upload {i+1} failed: {err}")
                 bot.send_message(
@@ -615,7 +618,8 @@ def cb_confirm(call):
         # آپلود کاور
         cover_url = None
         if cover_file_id:
-            cover_url, err = upload_media(bot, cover_file_id, "image")
+            cover_url, err = upload_media(
+                bot, cover_file_id, "image", api_key=zernio_api_key)
             if not cover_url:
                 print(f"[confirm] cover upload failed: {err}")
                 bot.send_message(user_id, f"❌ آپلود کاور انجام نشد.\n\n{err}")

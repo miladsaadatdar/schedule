@@ -38,6 +38,7 @@ class MediaUploadTests(unittest.TestCase):
             patch.object(zernio, "R2_PUBLIC_URL", None),
             patch.object(zernio, "R2_STORAGE_CONFIGURED", False),
             patch.object(zernio, "R2_STORAGE_PARTIAL", False),
+            patch.object(zernio, "ZERNIO_API_KEYS", []),
             patch.object(zernio, "TELEGRAM_TOKEN", "telegram-secret"),
             patch.object(zernio, "TELEGRAM_API_ID", "1234"),
             patch.object(zernio, "TELEGRAM_API_HASH", "api-hash"),
@@ -109,6 +110,80 @@ class MediaUploadTests(unittest.TestCase):
             aws_secret_access_key="r2-secret",
             region_name="auto",
         )
+
+    @patch("zernio.requests.put")
+    @patch("zernio.requests.post")
+    def test_zernio_upload_preserves_81mb_video_bytes(self, presign, put):
+        video_data = b"x" * (81 * 1024 * 1024)
+        presign.return_value = SimpleNamespace(
+            ok=True,
+            status_code=200,
+            json=lambda: {
+                "uploadUrl": "https://upload.example/signed",
+                "publicUrl": "https://media.example/video.mp4",
+            },
+        )
+        put.return_value = SimpleNamespace(ok=True, status_code=200)
+
+        with patch.object(
+            zernio, "_download_from_telegram", return_value=(video_data, "")
+        ):
+            url, error = zernio.upload_media(
+                FakeBot(), "video-id", "video", "video/mp4", "clip.mp4",
+                api_key="selected-zernio-key",
+            )
+
+        self.assertEqual(error, "")
+        self.assertEqual(url, "https://media.example/video.mp4")
+        presign.assert_called_once()
+        presign_args = presign.call_args
+        self.assertEqual(
+            presign_args.args[0], "https://api.zernio.com/v1/media/presign"
+        )
+        self.assertTrue(presign_args.kwargs["json"]["filename"].endswith(".mp4"))
+        self.assertEqual(
+            {key: value for key, value in presign_args.kwargs["json"].items()
+             if key != "filename"},
+            {"contentType": "video/mp4", "size": 81 * 1024 * 1024},
+        )
+        self.assertEqual(
+            presign_args.kwargs["headers"],
+            {
+                "Authorization": "Bearer selected-zernio-key",
+                "Content-Type": "application/json",
+            },
+        )
+        self.assertEqual(presign_args.kwargs["timeout"], 30)
+        put.assert_called_once_with(
+            "https://upload.example/signed",
+            data=video_data,
+            headers={"Content-Type": "video/mp4"},
+            timeout=300,
+        )
+        self.assertEqual(len(put.call_args.kwargs["data"]), 81 * 1024 * 1024)
+
+    @patch("zernio.requests.put")
+    @patch("zernio.requests.post")
+    def test_zernio_upload_rejects_non_https_urls(self, presign, put):
+        presign.return_value = SimpleNamespace(
+            ok=True,
+            status_code=200,
+            json=lambda: {
+                "uploadUrl": "http://upload.example/signed",
+                "publicUrl": "https://media.example/video.mp4",
+            },
+        )
+        with patch.object(
+            zernio, "_download_from_telegram", return_value=(b"video", "")
+        ):
+            url, error = zernio.upload_media(
+                FakeBot(), "video-id", "video", "video/mp4", "clip.mp4",
+                api_key="selected-zernio-key",
+            )
+
+        self.assertEqual(url, "")
+        self.assertIn("HTTPS", error)
+        put.assert_not_called()
 
     def test_partial_r2_configuration_does_not_fall_back_to_supabase(self):
         with patch.object(zernio, "R2_STORAGE_PARTIAL", True), patch(
