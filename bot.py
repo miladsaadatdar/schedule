@@ -67,10 +67,20 @@ def cmd_start(message):
 def cmd_status(message):
     if not check_access(message):
         return
-    from zernio import SUPABASE_URL, SUPABASE_KEY, ZERNIO_API_KEY, ZERNIO_API_KEYS, TELEGRAM_API_ID, TELEGRAM_API_HASH, BOT_VERSION
+    from zernio import (
+        SUPABASE_URL, SUPABASE_KEY, R2_STORAGE_CONFIGURED,
+        R2_STORAGE_PARTIAL, ZERNIO_API_KEY, ZERNIO_API_KEYS,
+        TELEGRAM_API_ID, TELEGRAM_API_HASH, BOT_VERSION,
+    )
     lines = [f"نسخه: {BOT_VERSION}"]
-    lines.append(f"SUPABASE_URL: {'✅' if SUPABASE_URL else '❌'}")
-    lines.append(f"SUPABASE_KEY: {'✅' if (SUPABASE_KEY and SUPABASE_KEY.startswith('eyJ')) else '❌'}")
+    if R2_STORAGE_CONFIGURED:
+        lines.append("ذخیره‌سازی رسانه: Cloudflare R2 ✅")
+    elif R2_STORAGE_PARTIAL:
+        lines.append("تنظیمات Cloudflare R2: ناقص ❌")
+    else:
+        lines.append("ذخیره‌سازی رسانه: Supabase")
+        lines.append(f"SUPABASE_URL: {'✅' if SUPABASE_URL else '❌'}")
+        lines.append(f"SUPABASE_KEY: {'✅' if SUPABASE_KEY else '❌'}")
     lines.append(f"ZERNIO_API_KEY: {'✅' if ZERNIO_API_KEY else '❌'}")
     lines.append(f"ZERNIO_API_KEY_2: {'✅' if len(ZERNIO_API_KEYS) > 1 else '❌'}")
     lines.append(f"TELEGRAM_TOKEN: {'✅' if TELEGRAM_TOKEN else '❌'}")
