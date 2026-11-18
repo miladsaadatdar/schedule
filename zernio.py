@@ -13,8 +13,16 @@ import requests
 import boto3
 
 ZERNIO_API_KEY = os.getenv("ZERNIO_API_KEY")
-ZERNIO_API_KEYS = [
-    key for key in (ZERNIO_API_KEY, os.getenv("ZERNIO_API_KEY_2")) if key
+_ZERNIO_API_KEY_PREFIX = "ZERNIO_API_KEY_"
+_numbered_zernio_api_keys = []
+for _name, _value in os.environ.items():
+    _suffix = _name[len(_ZERNIO_API_KEY_PREFIX):] if _name.startswith(
+        _ZERNIO_API_KEY_PREFIX
+    ) else ""
+    if _suffix.isdigit() and _value:
+        _numbered_zernio_api_keys.append((int(_suffix), _value))
+ZERNIO_API_KEYS = ([ZERNIO_API_KEY] if ZERNIO_API_KEY else []) + [
+    value for _, value in sorted(_numbered_zernio_api_keys)
 ]
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 SUPABASE_URL = os.getenv("SUPABASE_URL")
