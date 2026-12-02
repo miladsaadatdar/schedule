@@ -9,6 +9,8 @@ class FakeBot:
     def __init__(self, token):
         self.cleared_chats = []
         self.sent_messages = []
+        self.next_steps = []
+        self.answered_callbacks = []
 
     def message_handler(self, *args, **kwargs):
         return lambda handler: handler
@@ -26,11 +28,34 @@ class FakeBot:
     def delete_message(self, chat_id, message_id):
         pass
 
+    def register_next_step_handler(self, message, handler, *args):
+        self.next_steps.append((message, handler, args))
+
+    def answer_callback_query(self, callback_id, text=None, **kwargs):
+        self.answered_callbacks.append((callback_id, text, kwargs))
+
+
+class FakeInlineKeyboardButton:
+    def __init__(self, text, callback_data=None):
+        self.text = text
+        self.callback_data = callback_data
+
+
+class FakeInlineKeyboardMarkup:
+    def __init__(self):
+        self.keyboard = []
+
+    def add(self, *buttons):
+        self.keyboard.append(list(buttons))
+
 
 def load_bot_module():
     telebot_module = python_types.ModuleType("telebot")
     telebot_module.TeleBot = FakeBot
-    telebot_module.types = python_types.SimpleNamespace()
+    telebot_module.types = python_types.SimpleNamespace(
+        InlineKeyboardButton=FakeInlineKeyboardButton,
+        InlineKeyboardMarkup=FakeInlineKeyboardMarkup,
+    )
     pyrogram_module = python_types.ModuleType("pyrogram")
     pyrogram_module.__version__ = "test"
     dotenv_module = python_types.ModuleType("dotenv")
@@ -64,6 +89,8 @@ class BotFlowTests(unittest.TestCase):
         bot.media_feedback_timers.clear()
         bot.bot.cleared_chats.clear()
         bot.bot.sent_messages.clear()
+        bot.bot.next_steps.clear()
+        bot.bot.answered_callbacks.clear()
 
     def message(self, user_id, text=None, photo=None, video=None, document=None):
         return python_types.SimpleNamespace(
@@ -221,6 +248,71 @@ class BotFlowTests(unittest.TestCase):
             file_name="clip.mp4", api_key=None,
         )
         self.assertIn("Safe actionable reason", bot.bot.sent_messages[-1][1])
+
+    def test_caption_topic_generates_preview_and_keeps_account_template(self):
+        user_id = 123
+        bot.user_data[user_id] = {
+            "files": [{"file_id": "video"}],
+            "account_id": "page-1",
+            "account_key_index": 1,
+            "account_name": "پیج فروشگاه",
+        }
+        message = self.message(user_id, text="معرفی محصول جدید")
+
+        with patch.object(
+            bot, "get_caption_template", return_value="لحن صمیمی و کوتاه"
+        ) as get_template, patch.object(
+            bot, "generate_caption", return_value="کپشن پیشنهادی"
+        ) as generate:
+            bot.step_caption_topic(message)
+
+        get_template.assert_called_once_with(user_id, "page-1", 1)
+        generate.assert_called_once_with("معرفی محصول جدید", "لحن صمیمی و کوتاه")
+        self.assertEqual(bot.user_data[user_id]["caption"], "کپشن پیشنهادی")
+        self.assertIn("کپشن پیشنهادی", bot.bot.sent_messages[-1][1])
+        callbacks = [
+            button.callback_data
+            for row in bot.bot.sent_messages[-1][2]["reply_markup"].keyboard
+            for button in row
+        ]
+        self.assertEqual(callbacks, [
+            "caption_accept", "caption_edit_generated", "caption_regenerate"
+        ])
+
+    def test_template_generation_error_prompts_user_again(self):
+        user_id = 123
+        bot.user_data[user_id] = {
+            "files": [{"file_id": "video"}],
+            "account_id": "page-1",
+            "account_key_index": 0,
+        }
+
+        with patch.object(
+            bot, "get_caption_template", side_effect=bot.CaptionWriterError("API key missing")
+        ):
+            bot.step_caption_topic(self.message(user_id, text="موضوع"))
+
+        self.assertIn("API key missing", bot.bot.sent_messages[-1][1])
+        callbacks = [
+            button.callback_data
+            for row in bot.bot.sent_messages[-1][2]["reply_markup"].keyboard
+            for button in row
+        ]
+        self.assertEqual(callbacks, ["caption_regenerate", "caption_manual"])
+
+    def test_done_command_is_not_used_as_caption_topic(self):
+        user_id = 123
+        bot.user_data[user_id] = {
+            "files": [{"file_id": "video"}],
+            "account_id": "page-1",
+            "account_key_index": 0,
+        }
+
+        with patch.object(bot, "generate_caption") as generate:
+            bot.step_caption_topic(self.message(user_id, text="/done"))
+
+        generate.assert_not_called()
+        self.assertIs(bot.bot.next_steps[-1][1], bot.step_caption_topic)
 
 
 if __name__ == "__main__":

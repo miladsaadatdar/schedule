@@ -1,5 +1,6 @@
 .env
 .env.local
+caption_templates.json
 __pycache__/
 *.py[cod]
 *$py.class
