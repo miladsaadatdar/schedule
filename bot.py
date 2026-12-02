@@ -11,6 +11,13 @@ load_dotenv()
 
 from database import save_post, get_user_posts, cancel_post
 from zernio import schedule_post_on_zernio, upload_media, get_zernio_accounts
+from caption_writer import (
+    CaptionWriterError,
+    delete_caption_template,
+    generate_caption,
+    get_caption_template,
+    set_caption_template,
+)
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
@@ -18,6 +25,7 @@ bot = telebot.TeleBot(TELEGRAM_TOKEN)
 user_data = {}
 user_data_lock = threading.RLock()
 media_feedback_timers = {}
+template_setup_data = {}
 
 ALLOWED_USERS = [int(x) for x in os.getenv("ALLOWED_USERS", "").split(",") if x.strip()]
 
@@ -42,6 +50,7 @@ def check_access(message):
 def main_menu():
     markup = types.InlineKeyboardMarkup()
     markup.add(types.InlineKeyboardButton("📅 زمان‌بندی محتوا", callback_data="menu_schedule"))
+    markup.add(types.InlineKeyboardButton("🎨 الگوهای کپشن", callback_data="menu_caption_templates"))
     markup.add(
         types.InlineKeyboardButton("📅 لیست پست‌ها", callback_data="menu_list"),
         types.InlineKeyboardButton("🗑 لغو پست", callback_data="menu_cancel")
@@ -102,7 +111,7 @@ def cmd_help(message):
 
 1️⃣ عکس یا ویدیو بفرست (یا چند فایل برای اسلایدی)
 2️⃣ /done بزن وقتی ارسال فایل‌ها تموم شد
-3️⃣ نوع محتوا (پست، استوری یا ترایال)، پیج، کپشن و زمان رو انتخاب کن
+3️⃣ نوع محتوا و پیج را انتخاب کن؛ کپشن را دستی بنویس یا با الگوی همان پیج تولید کن
 4️⃣ تایید!
 
 ❓ اکانت جدید؟ از پنل مدیریت وصلش کن، ربات خودش نشون میده.""")
@@ -126,6 +135,13 @@ def cmd_schedule(message):
     start_collection(message.chat.id)
 
 
+@bot.message_handler(commands=['caption_template'])
+def cmd_caption_template(message):
+    if not check_access(message):
+        return
+    show_template_account_picker(message.chat.id)
+
+
 @bot.message_handler(commands=['cancel'])
 def cmd_cancel_flow(message):
     if not check_access(message):
@@ -135,7 +151,8 @@ def cmd_cancel_flow(message):
 
 
 @bot.callback_query_handler(func=lambda c: c.data in (
-    'menu_schedule', 'menu_feed', 'menu_story', 'menu_list', 'menu_cancel'
+    'menu_schedule', 'menu_feed', 'menu_story', 'menu_list', 'menu_cancel',
+    'menu_caption_templates'
 ))
 def cb_menu(call):
     user_id = call.message.chat.id
@@ -146,6 +163,9 @@ def cb_menu(call):
         elif call.data == 'menu_list':
             bot.delete_message(user_id, call.message.message_id)
             cmd_list(call.message)
+        elif call.data == 'menu_caption_templates':
+            bot.delete_message(user_id, call.message.message_id)
+            show_template_account_picker(user_id)
         elif call.data == 'menu_cancel':
             bot.delete_message(user_id, call.message.message_id)
             cmd_cancel(call.message)
@@ -433,6 +453,165 @@ def show_account_picker(user_id):
     bot.send_message(user_id, "کدوم پیج؟", reply_markup=markup)
 
 
+def show_template_account_picker(user_id):
+    accounts = get_zernio_accounts()
+    if not accounts:
+        bot.send_message(user_id, "❌ هیچ اکانتی متصل نیست!\nاز پنل مدیریت وصل کن.")
+        return
+
+    markup = types.InlineKeyboardMarkup()
+    for acc in accounts:
+        name = acc.get("name") or acc.get("username") or acc.get("_id", "?")
+        platform = acc.get("platform", "")
+        acc_id = acc.get("_id", "")
+        key_index = acc.get("_zernio_key_index", 0)
+        label = f"📱 {name} (زرنیو {key_index + 1})"
+        if platform:
+            label += f" ({platform})"
+        markup.add(types.InlineKeyboardButton(
+            label, callback_data=f"templateacc_{key_index}_{acc_id}"
+        ))
+    bot.send_message(user_id, "الگوی کپشن کدام پیج را می‌خواهی تنظیم کنی؟", reply_markup=markup)
+
+
+def _show_template_editor(user_id, account_id, key_index, account_name):
+    template_setup_data[user_id] = {
+        "account_id": account_id,
+        "key_index": key_index,
+        "account_name": account_name,
+    }
+    try:
+        template = get_caption_template(user_id, account_id, key_index)
+    except CaptionWriterError as error:
+        bot.send_message(user_id, f"❌ {error}")
+        return
+
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton(
+        "✏️ " + ("ثبت یا تغییر الگو" if template else "ثبت الگو"),
+        callback_data=f"template_edit_{key_index}_{account_id}",
+    ))
+    if template:
+        markup.add(types.InlineKeyboardButton(
+            "🗑 حذف الگو", callback_data=f"template_delete_{key_index}_{account_id}"
+        ))
+    text = f"📱 {account_name}\n"
+    text += f"\nالگوی فعلی:\n{template}" if template else "\nبرای این پیج هنوز الگویی ثبت نشده."
+    bot.send_message(user_id, text, reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith('templateacc_'))
+def cb_template_account(call):
+    try:
+        user_id = call.message.chat.id
+        _, key_index, account_id = call.data.split('_', 2)
+        account_name = account_id
+        if call.message.reply_markup:
+            for row in call.message.reply_markup.keyboard:
+                for button in row:
+                    if button.callback_data == call.data:
+                        account_name = button.text
+        bot.delete_message(user_id, call.message.message_id)
+        _show_template_editor(user_id, account_id, int(key_index), account_name)
+        bot.answer_callback_query(call.id)
+    except Exception as error:
+        print(f"[ERROR] cb_template_account: {error}")
+        bot.answer_callback_query(call.id, "خطا!", show_alert=True)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("template_edit_"))
+def cb_template_edit(call):
+    user_id = call.message.chat.id
+    account = template_setup_data.get(user_id)
+    try:
+        _, _, key_index, account_id = call.data.split("_", 3)
+        key_index = int(key_index)
+    except (ValueError, TypeError):
+        account = None
+    if not account or account["account_id"] != account_id or account["key_index"] != key_index:
+        bot.answer_callback_query(call.id, "انتخاب پیج منقضی شده است.", show_alert=True)
+        return
+    bot.delete_message(user_id, call.message.message_id)
+    message = bot.send_message(
+        user_id,
+        "الگوی کپشن این پیج را بفرست.\n"
+        "مثلاً: فارسی و صمیمی بنویس، کوتاه باشد و آخرش ۳ هشتگ مرتبط بیاور.\n"
+        "می‌توانی لحن، ترتیب متن، میزان ایموجی و هشتگ یا محدودیت‌ها را توضیح بدهی.\n"
+        "برای لغو /cancel بزن.",
+    )
+    bot.register_next_step_handler(
+        message,
+        step_caption_template,
+        account["account_id"],
+        account["key_index"],
+        account["account_name"],
+    )
+    bot.answer_callback_query(call.id)
+
+
+def step_caption_template(message, account_id, key_index, account_name):
+    user_id = message.chat.id
+    if message.text and message.text.strip() == "/cancel":
+        template_setup_data.pop(user_id, None)
+        bot.send_message(user_id, "تنظیم الگو لغو شد.", reply_markup=main_menu())
+        return
+    template = (message.text or "").strip()
+    if not template:
+        prompt = bot.send_message(user_id, "متن الگو را به‌صورت پیام متنی بفرست:")
+        bot.register_next_step_handler(
+            prompt, step_caption_template, account_id, key_index, account_name
+        )
+        return
+    try:
+        set_caption_template(user_id, account_id, key_index, template)
+    except CaptionWriterError as error:
+        bot.send_message(user_id, f"❌ {error}")
+        prompt = bot.send_message(user_id, "متن الگو را دوباره بفرست یا /cancel بزن:")
+        bot.register_next_step_handler(
+            prompt, step_caption_template, account_id, key_index, account_name
+        )
+        return
+    template_setup_data.pop(user_id, None)
+    bot.send_message(user_id, f"✅ الگوی کپشن برای {account_name} ذخیره شد.")
+    data = user_data.get(user_id, {})
+    if (
+        data.get("awaiting_caption_template")
+        and data.get("account_id") == account_id
+        and data.get("account_key_index") == key_index
+    ):
+        data.pop("awaiting_caption_template", None)
+        _ask_caption_topic(user_id)
+    else:
+        bot.send_message(user_id, "برای تغییر یا تنظیم الگوی پیج دیگری از منو استفاده کن.",
+                         reply_markup=main_menu())
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("template_delete_"))
+def cb_template_delete(call):
+    user_id = call.message.chat.id
+    account = template_setup_data.get(user_id)
+    try:
+        _, _, key_index, account_id = call.data.split("_", 3)
+        key_index = int(key_index)
+    except (ValueError, TypeError):
+        account = None
+    if not account or account["account_id"] != account_id or account["key_index"] != key_index:
+        bot.answer_callback_query(call.id, "انتخاب پیج منقضی شده است.", show_alert=True)
+        return
+    try:
+        delete_caption_template(
+            user_id, account_id, key_index
+        )
+    except CaptionWriterError as error:
+        bot.send_message(user_id, f"❌ {error}")
+        bot.answer_callback_query(call.id)
+        return
+    template_setup_data.pop(user_id, None)
+    bot.delete_message(user_id, call.message.message_id)
+    bot.send_message(user_id, "✅ الگوی این پیج حذف شد.", reply_markup=main_menu())
+    bot.answer_callback_query(call.id)
+
+
 @bot.callback_query_handler(func=lambda c: c.data.startswith('acc_'))
 def cb_account(call):
     try:
@@ -441,6 +620,7 @@ def cb_account(call):
         key_index = int(key_index)
         from zernio import ZERNIO_API_KEYS
         user_data[user_id]['account_id'] = acc_id
+        user_data[user_id]['account_key_index'] = key_index
         user_data[user_id]['zernio_api_key'] = ZERNIO_API_KEYS[key_index]
         acc_name = acc_id
         if call.message.reply_markup:
@@ -454,11 +634,129 @@ def cb_account(call):
             user_data[user_id]['caption'] = ''
             show_publish_picker(user_id)
         else:
-            msg = bot.send_message(user_id, "📝 کپشن بنویس:")
-            bot.register_next_step_handler(msg, step_caption)
+            show_caption_mode_picker(user_id)
     except Exception as e:
         print(f"[ERROR] cb_account: {e}")
         bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
+
+
+def show_caption_mode_picker(user_id):
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton(
+        "✨ تولید کپشن بر اساس موضوع", callback_data="caption_auto"
+    ))
+    markup.add(types.InlineKeyboardButton(
+        "✍️ نوشتن کپشن دستی", callback_data="caption_manual"
+    ))
+    bot.send_message(user_id, "برای کپشن چه‌کار کنیم؟", reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda c: c.data in ("caption_auto", "caption_manual"))
+def cb_caption_mode(call):
+    user_id = call.message.chat.id
+    data = user_data.get(user_id)
+    if not data or not data.get("account_id"):
+        bot.answer_callback_query(call.id, "فرایند زمان‌بندی پیدا نشد.", show_alert=True)
+        return
+    bot.delete_message(user_id, call.message.message_id)
+    if call.data == "caption_manual":
+        message = bot.send_message(user_id, "📝 کپشن بنویس:")
+        bot.register_next_step_handler(message, step_caption)
+    else:
+        try:
+            template = get_caption_template(
+                user_id, data["account_id"], data["account_key_index"]
+            )
+        except CaptionWriterError as error:
+            bot.send_message(user_id, f"❌ {error}")
+            bot.answer_callback_query(call.id)
+            return
+        if not template:
+            data["awaiting_caption_template"] = True
+            _show_template_editor(
+                user_id,
+                data["account_id"],
+                data["account_key_index"],
+                data.get("account_name", data["account_id"]),
+            )
+            bot.send_message(user_id, "اول برای این پیج یک الگو ثبت کن؛ بعد موضوع ویدیو را می‌پرسم.")
+        else:
+            _ask_caption_topic(user_id)
+    bot.answer_callback_query(call.id)
+
+
+def _ask_caption_topic(user_id):
+    message = bot.send_message(
+        user_id,
+        "موضوع ویدیو یا پست را در چند خط توضیح بده تا بر اساس الگوی همین پیج کپشن پیشنهاد کنم:",
+    )
+    bot.register_next_step_handler(message, step_caption_topic)
+
+
+def step_caption_topic(message):
+    user_id = message.chat.id
+    if _flow_command(message):
+        return
+    topic = (message.text or "").strip()
+    parts = topic.split(maxsplit=1)
+    if parts and parts[0].split("@", 1)[0] == "/done":
+        _ask_caption_topic(user_id)
+        return
+    if not topic:
+        _ask_caption_topic(user_id)
+        return
+    data = user_data.get(user_id)
+    if not data or not data.get("account_id"):
+        bot.send_message(user_id, "فرایند زمان‌بندی منقضی شده است؛ دوباره شروع کن.")
+        return
+    try:
+        template = get_caption_template(
+            user_id, data["account_id"], data["account_key_index"]
+        )
+        caption = generate_caption(topic, template)
+    except CaptionWriterError as error:
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton(
+            "🔄 تلاش دوباره", callback_data="caption_regenerate"
+        ))
+        markup.add(types.InlineKeyboardButton(
+            "✍️ نوشتن کپشن دستی", callback_data="caption_manual"
+        ))
+        bot.send_message(user_id, f"❌ {error}", reply_markup=markup)
+        return
+    data["caption"] = caption
+    data["caption_topic"] = topic
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton(
+        "✅ استفاده از این کپشن", callback_data="caption_accept"
+    ))
+    markup.add(types.InlineKeyboardButton(
+        "✏️ ویرایش دستی", callback_data="caption_edit_generated"
+    ))
+    markup.add(types.InlineKeyboardButton(
+        "🔄 پیشنهاد دوباره", callback_data="caption_regenerate"
+    ))
+    bot.send_message(user_id, f"✨ پیشنهاد کپشن:\n\n{caption}", reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda c: c.data in (
+    "caption_accept", "caption_edit_generated", "caption_regenerate"
+))
+def cb_caption_result(call):
+    user_id = call.message.chat.id
+    data = user_data.get(user_id)
+    if not data:
+        bot.answer_callback_query(call.id, "فرایند زمان‌بندی پیدا نشد.", show_alert=True)
+        return
+    bot.delete_message(user_id, call.message.message_id)
+    if call.data == "caption_accept":
+        show_publish_picker(user_id)
+    elif call.data == "caption_edit_generated":
+        message = bot.send_message(user_id, "کپشن دلخواهت را بفرست:")
+        bot.register_next_step_handler(message, step_caption)
+    else:
+        _ask_caption_topic(user_id)
+    bot.answer_callback_query(call.id)
 
 
 def step_caption(message):
