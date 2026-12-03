@@ -59,6 +59,9 @@ class CaptionWriterTests(unittest.TestCase):
         self.assertEqual(request["headers"]["Authorization"], "Bearer test-api-key")
         prompt = request["json"]["messages"][1]["content"]
         self.assertIn("لحن صمیمی", prompt)
+        instructions = request["json"]["messages"][0]["content"]
+        self.assertIn("نمونه واقعی", instructions)
+        self.assertIn("عیناً کپی نکن", instructions)
         self.assertIn("معرفی محصول", prompt)
         self.assertEqual(request["json"]["model"], caption_writer.OPENAI_MODEL)
 
