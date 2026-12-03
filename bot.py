@@ -2,6 +2,7 @@ import mimetypes
 import os
 import threading
 
+import requests
 import telebot
 from telebot import types
 from datetime import date, datetime, time, timedelta, timezone
@@ -9,8 +10,22 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from database import save_post, get_user_posts, cancel_post, update_post_status
-from zernio import schedule_post_on_zernio, upload_media, get_zernio_accounts
+from database import (
+    cancel_post,
+    get_user_post,
+    get_user_posts,
+    save_post,
+    update_post_fields,
+    update_post_status,
+)
+from zernio import (
+    ZernioScheduleOutcomeUnknown,
+    get_zernio_accounts,
+    find_scheduled_post,
+    schedule_post_on_zernio,
+    update_scheduled_post,
+    upload_media,
+)
 from caption_writer import (
     CaptionWriterError,
     delete_caption_template,
@@ -43,6 +58,7 @@ scheduling_lock = threading.Lock()
 media_feedback_timers = {}
 template_setup_data = {}
 content_model_setup_data = {}
+post_edit_data = {}
 
 ALLOWED_USERS = [int(x) for x in os.getenv("ALLOWED_USERS", "").split(",") if x.strip()]
 
@@ -227,6 +243,7 @@ def clear_user_flow(user_id, expected_data=None):
         _cancel_media_feedback_locked(user_id)
         user_data.pop(user_id, None)
         content_model_setup_data.pop(user_id, None)
+        post_edit_data.pop(user_id, None)
         bot.clear_step_handler_by_chat_id(user_id)
 
 
@@ -1001,9 +1018,16 @@ def step_caption_topic(message):
         return
     data["caption"] = caption
     data["caption_topic"] = topic
+    _show_caption_preview(user_id, caption)
+
+
+def _show_caption_preview(user_id, caption):
     markup = types.InlineKeyboardMarkup()
     markup.add(types.InlineKeyboardButton(
         "✅ استفاده از این کپشن", callback_data="caption_accept"
+    ))
+    markup.add(types.InlineKeyboardButton(
+        "💬 اصلاح با توضیح", callback_data="caption_refine"
     ))
     markup.add(types.InlineKeyboardButton(
         "✏️ ویرایش دستی", callback_data="caption_edit_generated"
@@ -1015,7 +1039,7 @@ def step_caption_topic(message):
 
 
 @bot.callback_query_handler(func=lambda c: c.data in (
-    "caption_accept", "caption_edit_generated", "caption_regenerate"
+    "caption_accept", "caption_refine", "caption_edit_generated", "caption_regenerate"
 ))
 def cb_caption_result(call):
     user_id = call.message.chat.id
@@ -1026,12 +1050,61 @@ def cb_caption_result(call):
     bot.delete_message(user_id, call.message.message_id)
     if call.data == "caption_accept":
         show_publish_picker(user_id)
+    elif call.data == "caption_refine":
+        message = bot.send_message(
+            user_id,
+            "چه تغییری می‌خواهی؟ مثلاً بخشی را اصلاح کن، نکته‌ای اضافه کن "
+            "یا لحن را کمی عوض کن. کپشن فعلی حفظ می‌شود و بر اساس توضیحت اصلاحش می‌کنم.",
+        )
+        bot.register_next_step_handler(message, step_caption_revision)
     elif call.data == "caption_edit_generated":
         message = bot.send_message(user_id, "کپشن دلخواهت را بفرست:")
         bot.register_next_step_handler(message, step_caption)
     else:
         _ask_caption_topic(user_id)
     bot.answer_callback_query(call.id)
+
+
+def step_caption_revision(message):
+    user_id = message.chat.id
+    if _flow_command(message):
+        return
+    instructions = (message.text or "").strip()
+    if not instructions:
+        prompt = bot.send_message(user_id, "توضیح اصلاح را به‌صورت پیام متنی بفرست:")
+        bot.register_next_step_handler(prompt, step_caption_revision)
+        return
+
+    data = user_data.get(user_id)
+    if (
+        not data
+        or not data.get("account_id")
+        or not data.get("caption")
+        or not data.get("caption_topic")
+    ):
+        bot.send_message(user_id, "کپشن قبلی پیدا نشد؛ دوباره تولیدش کن.")
+        return
+    try:
+        template = get_caption_template(
+            user_id, data["account_id"], data["account_key_index"]
+        )
+        caption = generate_caption(
+            data["caption_topic"],
+            template,
+            previous_caption=data["caption"],
+            revision_instructions=instructions,
+        )
+    except CaptionWriterError as error:
+        bot.send_message(user_id, f"❌ {error}")
+        prompt = bot.send_message(
+            user_id, "توضیح اصلاح را دوباره بفرست یا /cancel بزن:"
+        )
+        bot.register_next_step_handler(prompt, step_caption_revision)
+        return
+
+    data["caption"] = caption
+    data["caption_revision_instructions"] = instructions
+    _show_caption_preview(user_id, caption)
 
 
 def step_caption(message):
@@ -1119,6 +1192,8 @@ def show_publish_picker(user_id):
         bot.send_message(user_id, f"❌ {error}")
         return
     markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton(
+        "⚡ همین الان منتشر شود", callback_data="publish_now"))
     if slots:
         suggested_slot = slots[0]
         slots_by_date = {}
@@ -1146,38 +1221,21 @@ def show_publish_picker(user_id):
     else:
         bot.send_message(
             user_id,
-            "❌ در ۱۲ هفتهٔ آینده اسلات خالی پیدا نشد.",
+            "برای روزهای آینده اسلات خالی پیدا نشد؛ می‌توانی همین الان منتشر کنی.",
             reply_markup=markup,
         )
 
 
 def get_available_schedule_slots(user_id, account_id, now=None, limit=6):
-    """Return upcoming weekly slots on dates with no pending post for this account."""
+    """Return today, tomorrow, and configured weekly slots for this account."""
     now = (now or tehran_now()).replace(tzinfo=None)
-    posts = get_user_posts(user_id)
     settings = get_schedule_settings(user_id)
-    data = user_data.get(user_id, {})
-    account_name = data.get("account_name")
-    reserved_dates = set()
-
-    for post in posts:
-        post_account_id = post.get("account_id")
-        if post_account_id:
-            if str(post_account_id) != str(account_id):
-                continue
-        elif post.get("account") != account_name:
-            continue
-
-        schedule_value = post.get("schedule_iso") or post.get("schedule_time", "")
-        try:
-            reserved_dates.add(date.fromisoformat(str(schedule_value)[:10]))
-        except ValueError:
-            continue
+    reserved_dates = get_reserved_schedule_dates(user_id, account_id)
 
     slots = []
     for day_offset in range(84):
         candidate_date = now.date() + timedelta(days=day_offset)
-        if candidate_date.weekday() not in settings["weekdays"]:
+        if day_offset > 1 and candidate_date.weekday() not in settings["weekdays"]:
             continue
         if candidate_date in reserved_dates:
             continue
@@ -1193,6 +1251,30 @@ def get_available_schedule_slots(user_id, account_id, now=None, limit=6):
         if len({slot["date"] for slot in slots}) >= limit:
             break
     return slots
+
+
+def get_reserved_schedule_dates(user_id, account_id):
+    posts = get_user_posts(user_id)
+    account_name = user_data.get(user_id, {}).get("account_name")
+    reserved_dates = set()
+    for post in posts:
+        post_account_id = post.get("account_id")
+        if post_account_id:
+            if str(post_account_id) != str(account_id):
+                continue
+        elif post.get("account") != account_name:
+            continue
+
+        schedule_value = post.get("schedule_iso") or post.get("schedule_time", "")
+        try:
+            reserved_dates.add(date.fromisoformat(str(schedule_value)[:10]))
+        except ValueError:
+            continue
+    return reserved_dates
+
+
+def is_schedule_date_available(user_id, account_id, scheduled_date):
+    return scheduled_date not in get_reserved_schedule_dates(user_id, account_id)
 
 
 def get_selectable_schedule_slots(user_id, account_id):
@@ -1227,6 +1309,32 @@ def show_custom_publish_picker(user_id):
     bot.send_message(user_id, "📅 کی استوری بشه؟", reply_markup=markup)
 
 
+@bot.callback_query_handler(func=lambda c: c.data == "publish_now")
+def cb_publish_now(call):
+    user_id = call.message.chat.id
+    data = user_data.get(user_id)
+    if not data or not data.get("account_id"):
+        bot.answer_callback_query(call.id, "فرایند زمان‌بندی پیدا نشد.", show_alert=True)
+        return
+    try:
+        scheduled_now = tehran_now().replace(tzinfo=None)
+        scheduled_date = scheduled_now.date()
+        if not is_schedule_date_available(user_id, data["account_id"], scheduled_date):
+            bot.answer_callback_query(
+                call.id, "برای این پیج امروز یک محتوا زمان‌بندی شده است.", show_alert=True
+            )
+            return
+        data["schedule_display"] = "همین الان"
+        data["schedule_iso"] = scheduled_now.isoformat(timespec="seconds")
+        data["schedule_fixed_slot"] = False
+        data["schedule_publish_now"] = True
+        bot.delete_message(user_id, call.message.message_id)
+        show_confirm(user_id)
+        bot.answer_callback_query(call.id)
+    except (KeyError, ContentModelError) as error:
+        bot.answer_callback_query(call.id, str(error), show_alert=True)
+
+
 @bot.callback_query_handler(func=lambda c: c.data.startswith("slot_"))
 def cb_slot(call):
     user_id = call.message.chat.id
@@ -1257,6 +1365,7 @@ def cb_slot(call):
         )
         data["schedule_iso"] = f"{selected_date}T{hour:02d}:00:00"
         data["schedule_fixed_slot"] = True
+        data["schedule_publish_now"] = False
         bot.delete_message(user_id, call.message.message_id)
         show_confirm(user_id)
         bot.answer_callback_query(call.id)
@@ -1282,10 +1391,12 @@ def cb_day(call):
             user_data[user_id]['schedule_display'] = "همین الان"
             user_data[user_id]['schedule_iso'] = None
             user_data[user_id]['schedule_fixed_slot'] = False
+            user_data[user_id]['schedule_publish_now'] = False
             show_confirm(user_id)
         else:
             user_data[user_id]['selected_date'] = call.data.replace('day_', '')
             user_data[user_id]['schedule_fixed_slot'] = False
+            user_data[user_id]['schedule_publish_now'] = False
             show_time_picker(user_id, user_data[user_id]['selected_date'])
     except Exception as e:
         print(f"[ERROR] cb_day: {e}")
@@ -1315,6 +1426,7 @@ def cb_time(call):
         user_data[user_id]['schedule_display'] = f"{selected_date} ساعت {hour}:00"
         user_data[user_id]['schedule_iso'] = f"{selected_date}T{hour}:00:00"
         user_data[user_id]['schedule_fixed_slot'] = False
+        user_data[user_id]['schedule_publish_now'] = False
 
         bot.delete_message(user_id, call.message.message_id)
         show_confirm(user_id)
@@ -1354,66 +1466,34 @@ def show_confirm(user_id):
 def cb_confirm(call):
     try:
         user_id = call.message.chat.id
-        flow_data = user_data.get(user_id)
-        data = flow_data or {}
-
+        data = user_data.get(user_id)
+        if not data:
+            bot.answer_callback_query(call.id, "فرایند زمان‌بندی پیدا نشد.", show_alert=True)
+            return
         bot.delete_message(user_id, call.message.message_id)
-
-        files = data.get('files', [])
+        files = sorted(
+            (dict(item) for item in data.get("files", [])),
+            key=lambda item: item.get("message_id", 0),
+        )
         if not files:
             bot.send_message(user_id, "❌ فایلی نیست! از اول شروع کن.")
             return
         if data.get("post_type", "feed") != "story" and not data.get(
             "schedule_fixed_slot"
-        ):
+        ) and not data.get("schedule_publish_now"):
             bot.send_message(
                 user_id, "برای پست‌ها باید یکی از اسلات‌های هفتگی را انتخاب کنی."
             )
             show_publish_picker(user_id)
             return
 
-        caption = data.get('caption', '')
-        schedule_display = data.get('schedule_display', '')
-        schedule_iso = data.get('schedule_iso', '')
-        account_id = data.get('account_id', '')
-        account_name = data.get('account_name', '?')
-        post_type = data.get('post_type', 'feed')
-        cover_file_id = data.get('cover_file_id')
-        zernio_api_key = data.get('zernio_api_key')
+        snapshot = dict(data)
+        snapshot["files"] = files
+        account_id = snapshot.get("account_id", "")
+        post_type = snapshot.get("post_type", "feed")
+        schedule_iso = snapshot.get("schedule_iso") or ""
 
-        # ── آپلود فایل‌ها ──
-        # Telegram updates can be handled concurrently, so append order is not
-        # necessarily the order in which the user sent the media.
-        files = sorted(files, key=lambda f: f['message_id'])
-        bot.send_message(user_id, f"⏳ در حال آپلود {len(files)} فایل...")
-
-        media_items = []
-        for i, f in enumerate(files):
-            url, err = upload_media(
-                bot, f['file_id'], f['type'],
-                mime_type=f.get('mime_type'), file_name=f.get('file_name'),
-                api_key=zernio_api_key)
-            if not url:
-                print(f"[confirm] upload {i+1} failed: {err}")
-                bot.send_message(
-                    user_id, f"❌ آپلود فایل {i+1} انجام نشد.\n\n{err}")
-                return
-            media_items.append({"type": f['type'], "url": url})
-            print(f"[confirm] file {i+1}/{len(files)} uploaded")
-
-        # آپلود کاور
-        cover_url = None
-        if cover_file_id:
-            cover_url, err = upload_media(
-                bot, cover_file_id, "image", api_key=zernio_api_key)
-            if not cover_url:
-                print(f"[confirm] cover upload failed: {err}")
-                bot.send_message(user_id, f"❌ آپلود کاور انجام نشد.\n\n{err}")
-                return
-
-        bot.send_message(user_id, "⏳ در حال زمان‌بندی...")
-
-        # Reserve the selected account/day before submitting it to Zernio.
+        # Reserve the account/day before starting background work.
         with scheduling_lock:
             configured_models = get_content_models(user_id, account_id)
             if configured_models and data.get("content_model") != get_expected_content_model(
@@ -1438,10 +1518,25 @@ def cb_confirm(call):
                 )
                 show_publish_picker(user_id)
                 return
+            if data.get("schedule_publish_now") and not is_schedule_date_available(
+                user_id, account_id, date.fromisoformat(schedule_iso[:10])
+            ):
+                bot.send_message(
+                    user_id,
+                    "⚠️ برای این پیج امروز یک محتوا ثبت شده؛ "
+                    "برای جلوگیری از دو پست در یک روز، زمان دیگری انتخاب کن.",
+                )
+                show_publish_picker(user_id)
+                return
             post = save_post(
-                user_id, account_name, caption, schedule_display,
+                user_id,
+                snapshot.get("account_name", "?"),
+                snapshot.get("caption", ""),
+                snapshot.get("schedule_display", ""),
                 account_id=account_id, schedule_iso=schedule_iso or None,
-                content_model=data.get("content_model"),
+                content_model=snapshot.get("content_model"),
+                account_key_index=snapshot.get("account_key_index", 0),
+                status="uploading",
             )
         if not post:
             bot.send_message(
@@ -1449,66 +1544,218 @@ def cb_confirm(call):
             )
             return
 
-        # استوری‌ها باید به‌صورت جداگانه ارسال شوند.
-        # هر فایل = یک استوری، با همان ترتیب دریافت‌شده.
-        if post_type == 'story':
-            successes = 0
-            for i, item in enumerate(media_items):
-                success, response = schedule_post_on_zernio(
-                    '', [item], schedule_iso, account_id,
-                    post_type='story', cover_url=None, api_key=zernio_api_key)
-                if success:
-                    successes += 1
-                else:
-                    print(f"[ERROR] story {i + 1} schedule failed: {response}")
-                    bot.send_message(
-                        user_id,
-                        f"⚠️ استوری شماره {i + 1} زمان‌بندی نشد."
-                    )
+        try:
+            worker = threading.Thread(
+                target=_process_post_in_background,
+                args=(user_id, post, snapshot),
+                daemon=True,
+                name=f"post-upload-{user_id}-{post['id']}",
+            )
+            worker.start()
+        except RuntimeError as error:
+            update_post_fields(
+                user_id, post["id"], status="failed",
+                error_message=f"شروع آپلود ناموفق شد: {type(error).__name__}",
+            )
+            raise
 
-            if successes == len(media_items):
-                bot.send_message(
-                    user_id,
-                    f"""✅ {successes} استوری زمان‌بندی شد!
-
-📱 {account_name}
-📅 {schedule_display}
-📎 ترتیب فایل‌ها حفظ شد."""
-                )
-            elif successes == 0:
-                update_post_status(post["id"], "failed", user_id=user_id)
-            else:
-                bot.send_message(
-                    user_id,
-                    f"⚠️ {successes} از {len(media_items)} استوری زمان‌بندی شد."
-                )
-        else:
-            # پست / ریلز / ترایال
-            success, response = schedule_post_on_zernio(
-                caption, media_items, schedule_iso, account_id,
-                post_type=post_type, cover_url=cover_url,
-                api_key=zernio_api_key)
-
-            if success:
-                post_id = post.get('id', '?') if post else '?'
-                bot.send_message(user_id, f"""✅ پست زمان‌بندی شد!
-
-🆔 {post_id}
-📱 {account_name}
-📅 {schedule_display}""")
-            else:
-                update_post_status(post["id"], "failed", user_id=user_id)
-                print(f"[ERROR] schedule failed: {response}")
-                bot.send_message(user_id, "⚠️ مشکل در زمان‌بندی! دوباره تلاش کن.")
-
-        if flow_data is not None:
-            clear_user_flow(user_id, expected_data=flow_data)
-
+        clear_user_flow(user_id, expected_data=data)
+        bot.send_message(
+            user_id,
+            f"✅ کار پست {post['id']} شروع شد. آپلود در پس‌زمینه انجام می‌شود؛ "
+            "می‌توانی هم‌زمان پست دیگری آماده کنی. نتیجه و خطاها در «لیست پست‌ها» می‌آیند.",
+        )
     except Exception as e:
-        print(f"[ERROR] cb_confirm: {e}")
-        import traceback
-        traceback.print_exc()
-        bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
+        print(f"[ERROR] cb_confirm failed: {type(e).__name__}")
+        _notify_confirm_failure(
+            call.message.chat.id,
+            "ثبت درخواست شروع نشد. پست در فهرست بررسی خطا را ببین و دوباره تلاش کن.",
+        )
+
+
+def _process_post_in_background(user_id, post, data):
+    post_id = post["id"]
+    phase = "آپلود فایل"
+    schedule_request_started = False
+    try:
+        files = data["files"]
+        media_items = []
+        for index, item in enumerate(files, start=1):
+            if not _post_is_uploading(user_id, post_id):
+                return
+            phase = f"آپلود فایل {index} از {len(files)}"
+            url, error = upload_media(
+                bot,
+                item["file_id"],
+                item["type"],
+                mime_type=item.get("mime_type"),
+                file_name=item.get("file_name"),
+                api_key=data.get("zernio_api_key"),
+            )
+            if not url:
+                raise RuntimeError(f"{phase}: {error}")
+            media_items.append({"type": item["type"], "url": url})
+
+        cover_url = None
+        if data.get("cover_file_id"):
+            if not _post_is_uploading(user_id, post_id):
+                return
+            phase = "آپلود کاور"
+            cover_url, error = upload_media(
+                bot, data["cover_file_id"], "image",
+                api_key=data.get("zernio_api_key"),
+            )
+            if not cover_url:
+                raise RuntimeError(f"{phase}: {error}")
+
+        post_type = data.get("post_type", "feed")
+        account_id = data.get("account_id", "")
+        schedule_iso = data.get("schedule_iso") or ""
+        if not _post_is_uploading(user_id, post_id):
+            return
+        if post_type == "story":
+            remote_ids = []
+            failures = []
+            for index, item in enumerate(media_items, start=1):
+                phase = f"ثبت استوری {index} در زرنیو"
+                schedule_request_started = True
+                success, response = schedule_post_on_zernio(
+                    "", [item], schedule_iso, account_id,
+                    post_type="story", api_key=data.get("zernio_api_key"),
+                    return_details=True,
+                )
+                if success:
+                    remote_ids.append(
+                        response.get("post_id") if isinstance(response, dict) else None
+                    )
+                else:
+                    failures.append(f"استوری {index}: {response}")
+            if not remote_ids:
+                raise RuntimeError("; ".join(failures) or "ثبت استوری ناموفق شد.")
+            error_message = "; ".join(failures) if failures else None
+            update_post_fields(
+                user_id, post_id,
+                status="pending",
+                error_message=error_message,
+                zernio_post_id=remote_ids[0],
+                zernio_post_ids=remote_ids,
+                media_items=media_items,
+                post_type=post_type,
+                cover_url=cover_url,
+            )
+            bot.send_message(
+                user_id,
+                f"✅ {len(remote_ids)} استوری برای {data.get('account_name', '?')} ثبت شد."
+                + (f"\n⚠️ {error_message}" if error_message else ""),
+            )
+            return
+
+        phase = f"ثبت {('ترایال' if post_type == 'trial' else 'پست')} در زرنیو"
+        schedule_request_started = True
+        success, response = schedule_post_on_zernio(
+            data.get("caption", ""),
+            media_items,
+            None if data.get("schedule_publish_now") else schedule_iso,
+            account_id,
+            post_type=post_type,
+            cover_url=cover_url,
+            api_key=data.get("zernio_api_key"),
+            return_details=True,
+            idempotency_key=post.get("idempotency_key"),
+        )
+        if not success:
+            message = _schedule_failure_message(post_type, response)
+            update_post_fields(
+                user_id, post_id, status="failed", error_message=message,
+            )
+            _notify_confirm_failure(
+                user_id, f"❌ پست {post_id} زمان‌بندی نشد.\n{message}"
+            )
+            return
+
+        remote_id = response.get("post_id") if isinstance(response, dict) else None
+        update_post_fields(
+            user_id,
+            post_id,
+            status="pending",
+            error_message=None,
+            zernio_post_id=remote_id,
+            media_items=media_items,
+            post_type=post_type,
+            cover_url=cover_url,
+        )
+        bot.send_message(
+            user_id,
+            f"✅ پست {post_id} زمان‌بندی شد!\n"
+            f"📱 {data.get('account_name', '?')}\n"
+            f"📅 {data.get('schedule_display', '')}",
+        )
+    except ZernioScheduleOutcomeUnknown as error:
+        message = (
+            f"{error.user_message} ممکن است پست در زرنیو ثبت شده باشد؛ "
+            "برای جلوگیری از تکرار، وضعیت را در زرنیو بررسی کن."
+        )
+        update_post_fields(
+            user_id, post_id, status="pending", error_message=message,
+        )
+        _notify_confirm_failure(user_id, f"⚠️ پست {post_id}: {message}")
+    except Exception as error:
+        print(f"[ERROR] background post {post_id} failed during {phase}: {type(error).__name__}")
+        if isinstance(error, RuntimeError):
+            message = str(error)
+        elif isinstance(error, (requests.ConnectionError, requests.Timeout)):
+            message = (
+                f"ارتباط شبکه هنگام {phase} قطع شد؛ "
+                "پست به زرنیو ارسال نشده است."
+            )
+        else:
+            message = f"خطا هنگام {phase}: {type(error).__name__}"
+        status = "pending" if schedule_request_started else "failed"
+        update_post_fields(
+            user_id, post_id, status=status, error_message=message,
+        )
+        _notify_confirm_failure(
+            user_id,
+            f"❌ پست {post_id} کامل نشد.\n{message}\nجزئیات را در «لیست پست‌ها» ببین.",
+        )
+
+
+def _post_is_uploading(user_id, post_id):
+    current = get_user_post(user_id, post_id)
+    return bool(current and current.get("status") == "uploading")
+
+
+def _notify_confirm_failure(user_id, message):
+    try:
+        bot.send_message(user_id, message)
+    except Exception as error:
+        print(
+            f"[ERROR] could not notify user after confirm failure: "
+            f"{type(error).__name__}"
+        )
+
+
+def _schedule_failure_message(post_type, response):
+    if response == "HTTP 400":
+        if post_type == "trial":
+            return (
+                "زرنیو درخواست ترایال را نپذیرفت (HTTP 400). ویدیو باید شرایط ترایال "
+                "اینستاگرام را داشته باشد؛ نوع ویدیو و اتصال پیج را بررسی کن. "
+                "پست به‌عنوان ناموفق ثبت شد و می‌توانی بعد از بررسی دوباره تلاش کنی."
+            )
+        return (
+            "زرنیو محتوای ارسالی را نپذیرفت (HTTP 400). نوع فایل و مشخصات پست را "
+            "بررسی کن و دوباره تلاش کن."
+        )
+    if response in ("HTTP 401", "HTTP 403"):
+        return (
+            f"زرنیو دسترسی زمان‌بندی را رد کرد ({response}). کلید API و اتصال پیج را بررسی کن."
+        )
+    if response == "HTTP 429":
+        return "زرنیو موقتاً درخواست‌ها را محدود کرده است؛ کمی بعد دوباره تلاش کن."
+    if isinstance(response, str) and response.startswith("HTTP 5"):
+        return f"سرویس زرنیو موقتاً خطا داد ({response})؛ کمی بعد دوباره تلاش کن."
+    return f"زرنیو زمان‌بندی را تأیید نکرد ({response}); وضعیت حساب و اتصال شبکه را بررسی کن."
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "confirm_no")
@@ -1522,18 +1769,315 @@ def cb_cancel(call):
 
 @bot.message_handler(commands=['list_posts'])
 def cmd_list(message):
-    posts = get_user_posts(message.chat.id)
+    posts = get_user_posts(message.chat.id, include_failures=True)
     if not posts:
-        bot.send_message(message.chat.id, "هیچ پستی نیست.")
+        bot.send_message(message.chat.id, "پست زمان‌بندی‌شده‌ای برای هیچ‌کدام از پیج‌ها نیست.")
         return
-    text = "📅 پست‌ها:\n\n"
-    for p in posts:
-        model = f"🏷 {p['content_model']}\n" if p.get("content_model") else ""
-        text += (
-            f"🆔 {p['id']} | ⏰ {p['schedule_time']}\n"
-            f"{model}📝 {p['caption'][:40]}...\n" + "─" * 25 + "\n"
+    posts.sort(key=lambda post: post.get("schedule_iso") or post.get("created_at") or "")
+    status_labels = {
+        "uploading": "در حال آپلود",
+        "pending": "زمان‌بندی‌شده",
+        "failed": "خطا",
+    }
+    for post in posts:
+        model = f"\n🏷 مدل: {post['content_model']}" if post.get("content_model") else ""
+        error = f"\n⚠️ دلیل: {post['error_message']}" if post.get("error_message") else ""
+        text = (
+            f"📱 پیج: {post.get('account', 'نامشخص')}\n"
+            f"🆔 پست {post['id']} — {status_labels.get(post.get('status'), post.get('status'))}\n"
+            f"⏰ {post.get('schedule_time') or 'زمان مشخص نشده'}{model}\n"
+            f"📝 {post.get('caption', '')[:300]}{error}"
         )
-    bot.send_message(message.chat.id, text)
+        markup = types.InlineKeyboardMarkup()
+        if post.get("status") == "pending":
+            markup.add(
+                types.InlineKeyboardButton(
+                    "✏️ تغییر کپشن", callback_data=f"postcaption_{post['id']}"
+                ),
+                types.InlineKeyboardButton(
+                    "🕒 تغییر زمان", callback_data=f"posttime_{post['id']}"
+                ),
+            )
+            markup.add(types.InlineKeyboardButton(
+                "🖼 تغییر کاور", callback_data=f"postcover_{post['id']}"
+            ))
+        bot.send_message(message.chat.id, text, reply_markup=markup)
+
+
+def _resolve_zernio_post(user_id, post):
+    if post.get("zernio_post_id"):
+        return post
+    if not post.get("account_id") or not post.get("schedule_iso"):
+        return None
+
+    from zernio import ZERNIO_API_KEYS
+
+    saved_index = post.get("account_key_index")
+    if saved_index is None:
+        key_indexes = range(len(ZERNIO_API_KEYS))
+    else:
+        try:
+            key_indexes = [int(saved_index)]
+        except (TypeError, ValueError):
+            return None
+
+    for key_index in key_indexes:
+        if key_index < 0 or key_index >= len(ZERNIO_API_KEYS):
+            continue
+        match = find_scheduled_post(
+            post["account_id"],
+            post.get("caption", ""),
+            post["schedule_iso"],
+            ZERNIO_API_KEYS[key_index],
+        )
+        if match:
+            remote_id, post_type = match
+            update_post_fields(
+                user_id,
+                post["id"],
+                zernio_post_id=remote_id,
+                post_type=post_type,
+                account_key_index=key_index,
+            )
+            post.update({
+                "zernio_post_id": remote_id,
+                "post_type": post_type,
+                "account_key_index": key_index,
+            })
+            return post
+    return None
+
+
+def _find_editable_post(user_id, post_id):
+    post = get_user_post(user_id, post_id)
+    if not post or post.get("status") != "pending":
+        return None
+    return _resolve_zernio_post(user_id, post)
+
+
+def _ask_post_edit(call, edit_type, prompt):
+    user_id = call.message.chat.id
+    try:
+        post_id = int(call.data.split("_", 1)[1])
+    except (ValueError, IndexError):
+        bot.answer_callback_query(call.id, "پست معتبر نیست.", show_alert=True)
+        return
+    if not _find_editable_post(user_id, post_id):
+        bot.answer_callback_query(
+            call.id, "این پست دیگر قابل ویرایش نیست یا از نسخهٔ قدیمی است.",
+            show_alert=True,
+        )
+        return
+    post_edit_data[user_id] = {"post_id": post_id, "type": edit_type}
+    message = bot.send_message(user_id, prompt)
+    handlers = {
+        "caption": step_post_caption,
+        "time": step_post_time,
+        "cover": step_post_cover,
+    }
+    bot.register_next_step_handler(message, handlers[edit_type])
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("postcaption_"))
+def cb_post_caption(call):
+    _ask_post_edit(call, "caption", "کپشن جدید را بفرست؛ برای لغو /cancel بزن.")
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("posttime_"))
+def cb_post_time(call):
+    _ask_post_edit(
+        call,
+        "time",
+        "زمان جدید را به شکل YYYY-MM-DD HH:MM بفرست (مثال: 2026-12-10 19:00).",
+    )
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("postcover_"))
+def cb_post_cover(call):
+    _ask_post_edit(call, "cover", "عکس کاور جدید را بفرست؛ برای لغو /cancel بزن.")
+
+
+def _get_post_edit_data(message, expected_type):
+    user_id = message.chat.id
+    if _flow_command(message):
+        post_edit_data.pop(user_id, None)
+        return None, None
+    edit = post_edit_data.get(user_id)
+    if not edit or edit.get("type") != expected_type:
+        return None, None
+    if (message.text or "").strip().split("@", 1)[0] == "/cancel":
+        post_edit_data.pop(user_id, None)
+        bot.send_message(user_id, "ویرایش لغو شد.")
+        return None, None
+    post = _find_editable_post(user_id, edit["post_id"])
+    if not post:
+        post_edit_data.pop(user_id, None)
+        bot.send_message(user_id, "این پست دیگر قابل ویرایش نیست.")
+        return None, None
+    return edit, post
+
+
+def _start_post_update(user_id, post, update_values, cover_file=None):
+    try:
+        threading.Thread(
+            target=_update_post_in_background,
+            args=(user_id, post, update_values, cover_file),
+            daemon=True,
+            name=f"post-edit-{user_id}-{post['id']}",
+        ).start()
+        bot.send_message(
+            user_id,
+            f"✅ تغییر پست {post['id']} شروع شد؛ نتیجه در فهرست پست‌ها نمایش داده می‌شود.",
+        )
+    except RuntimeError as error:
+        print(f"[ERROR] could not start post edit: {type(error).__name__}")
+        bot.send_message(user_id, "شروع ویرایش انجام نشد؛ دوباره تلاش کن.")
+
+
+def step_post_caption(message):
+    user_id = message.chat.id
+    edit, post = _get_post_edit_data(message, "caption")
+    if not edit:
+        return
+    caption = (message.text or "").strip()
+    if not caption:
+        prompt = bot.send_message(user_id, "کپشن خالی است؛ متن جدید را بفرست:")
+        bot.register_next_step_handler(prompt, step_post_caption)
+        return
+    post_edit_data.pop(user_id, None)
+    _start_post_update(user_id, post, {"content": caption})
+
+
+def step_post_time(message):
+    user_id = message.chat.id
+    edit, post = _get_post_edit_data(message, "time")
+    if not edit:
+        return
+    try:
+        new_time = datetime.strptime((message.text or "").strip(), "%Y-%m-%d %H:%M")
+    except ValueError:
+        prompt = bot.send_message(
+            user_id, "فرمت درست نیست. مثل 2026-12-10 19:00 بفرست:"
+        )
+        bot.register_next_step_handler(prompt, step_post_time)
+        return
+    if new_time <= tehran_now().replace(tzinfo=None):
+        prompt = bot.send_message(user_id, "زمان باید در آینده باشد؛ زمان دیگری بفرست:")
+        bot.register_next_step_handler(prompt, step_post_time)
+        return
+
+    for other in get_user_posts(user_id):
+        if str(other.get("id")) == str(post["id"]):
+            continue
+        if str(other.get("account_id")) != str(post.get("account_id")):
+            continue
+        if str(other.get("schedule_iso") or "")[:10] == new_time.date().isoformat():
+            prompt = bot.send_message(
+                user_id, "برای این پیج در آن روز پست دیگری هست؛ زمان دیگری بفرست:"
+            )
+            bot.register_next_step_handler(prompt, step_post_time)
+            return
+
+    post_edit_data.pop(user_id, None)
+    _start_post_update(
+        user_id,
+        post,
+        {
+            "scheduled_for": new_time.isoformat(timespec="seconds"),
+            "schedule_iso": new_time.isoformat(timespec="seconds"),
+            "schedule_time": (
+                f"{FARSI_DAYS[new_time.weekday()]} {new_time.day}/{new_time.month} "
+                f"ساعت {new_time.hour:02d}:{new_time.minute:02d}"
+            ),
+        },
+    )
+
+
+def step_post_cover(message):
+    user_id = message.chat.id
+    edit, post = _get_post_edit_data(message, "cover")
+    if not edit:
+        return
+    photo = getattr(message, "photo", None)
+    document = getattr(message, "document", None)
+    if photo:
+        file_id = photo[-1].file_id
+    elif document and (document.mime_type or "").startswith("image/"):
+        file_id = document.file_id
+    else:
+        prompt = bot.send_message(user_id, "کاور باید عکس باشد؛ عکس را بفرست:")
+        bot.register_next_step_handler(prompt, step_post_cover)
+        return
+    post_edit_data.pop(user_id, None)
+    _start_post_update(user_id, post, {}, cover_file=file_id)
+
+
+def _update_post_in_background(user_id, post, update_values, cover_file):
+    try:
+        _apply_post_update(user_id, post, update_values, cover_file)
+    except Exception as error:
+        print(f"[ERROR] post edit {post['id']} failed: {type(error).__name__}")
+        message = f"ویرایش پست کامل نشد: {type(error).__name__}"
+        update_post_fields(user_id, post["id"], error_message=message)
+        _notify_confirm_failure(
+            user_id,
+            f"❌ ویرایش پست {post['id']} انجام نشد. دلیل در فهرست پست‌ها ثبت شد.",
+        )
+
+
+def _apply_post_update(user_id, post, update_values, cover_file):
+    from zernio import ZERNIO_API_KEYS
+
+    post_id = post["id"]
+    try:
+        key_index = int(post.get("account_key_index", 0))
+    except (TypeError, ValueError):
+        key_index = -1
+    if key_index < 0 or key_index >= len(ZERNIO_API_KEYS):
+        error = "کلید زرنیو برای این پیج پیدا نشد."
+        update_post_fields(user_id, post_id, error_message=error)
+        _notify_confirm_failure(user_id, f"❌ پست {post_id}: {error}")
+        return
+
+    cover_url = None
+    if cover_file:
+        cover_url, error = upload_media(
+            bot, cover_file, "image", api_key=ZERNIO_API_KEYS[key_index]
+        )
+        if not cover_url:
+            update_post_fields(user_id, post_id, error_message=f"آپلود کاور: {error}")
+            _notify_confirm_failure(
+                user_id, f"❌ کاور پست {post_id} تغییر نکرد.\nدلیل: {error}"
+            )
+            return
+
+    success, response = update_scheduled_post(
+        post["zernio_post_id"],
+        post.get("account_id"),
+        ZERNIO_API_KEYS[key_index],
+        content=update_values.get("content"),
+        scheduled_for=update_values.get("scheduled_for"),
+        cover_url=cover_url,
+        post_type=post.get("post_type", "feed"),
+    )
+    if not success:
+        update_post_fields(
+            user_id, post_id, error_message=f"ویرایش در زرنیو ناموفق شد ({response})."
+        )
+        _notify_confirm_failure(
+            user_id,
+            f"❌ تغییر پست {post_id} انجام نشد ({response}). "
+            "دلیل در فهرست پست‌ها ثبت شد.",
+        )
+        return
+
+    fields = dict(update_values)
+    if cover_url:
+        fields["cover_url"] = cover_url
+    fields["error_message"] = None
+    update_post_fields(user_id, post_id, **fields)
+    bot.send_message(user_id, f"✅ تغییرات پست {post_id} ذخیره شد.")
 
 
 @bot.message_handler(commands=['cancel_post'])
@@ -1553,7 +2097,7 @@ def cmd_cancel(message):
 @bot.callback_query_handler(func=lambda c: c.data.startswith('cancelpost_'))
 def cb_cancel_post(call):
     post_id = int(call.data.replace('cancelpost_', ''))
-    if cancel_post(post_id):
+    if cancel_post(post_id, user_id=call.message.chat.id):
         bot.delete_message(call.message.chat.id, call.message.message_id)
         bot.send_message(call.message.chat.id, "✅ لغو شد!")
     else:
