@@ -709,6 +709,8 @@ def step_caption_topic(message):
     if not data or not data.get("account_id"):
         bot.send_message(user_id, "فرایند زمان‌بندی منقضی شده است؛ دوباره شروع کن.")
         return
+    data["caption_topic"] = topic
+    data["previous_captions"] = []
     try:
         template = get_caption_template(
             user_id, data["account_id"], data["account_key_index"]
@@ -725,7 +727,10 @@ def step_caption_topic(message):
         bot.send_message(user_id, f"❌ {error}", reply_markup=markup)
         return
     data["caption"] = caption
-    data["caption_topic"] = topic
+    _show_caption_preview(user_id, caption)
+
+
+def _show_caption_preview(user_id, caption):
     markup = types.InlineKeyboardMarkup()
     markup.add(types.InlineKeyboardButton(
         "✅ استفاده از این کپشن", callback_data="caption_accept"
@@ -755,8 +760,42 @@ def cb_caption_result(call):
         message = bot.send_message(user_id, "کپشن دلخواهت را بفرست:")
         bot.register_next_step_handler(message, step_caption)
     else:
-        _ask_caption_topic(user_id)
+        _regenerate_caption(user_id, data)
     bot.answer_callback_query(call.id)
+
+
+def _regenerate_caption(user_id, data):
+    topic = data.get("caption_topic")
+    if not topic:
+        _ask_caption_topic(user_id)
+        return
+    previous_captions = list(data.get("previous_captions", []))
+    current_caption = data.get("caption")
+    if current_caption and current_caption not in previous_captions:
+        previous_captions.append(current_caption)
+    previous_captions = previous_captions[-3:]
+
+    try:
+        template = get_caption_template(
+            user_id, data["account_id"], data["account_key_index"]
+        )
+        caption = generate_caption(
+            topic, template, previous_captions=previous_captions
+        )
+    except CaptionWriterError as error:
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton(
+            "🔄 تلاش دوباره", callback_data="caption_regenerate"
+        ))
+        markup.add(types.InlineKeyboardButton(
+            "✍️ نوشتن کپشن دستی", callback_data="caption_manual"
+        ))
+        bot.send_message(user_id, f"❌ {error}", reply_markup=markup)
+        return
+
+    data["previous_captions"] = previous_captions
+    data["caption"] = caption
+    _show_caption_preview(user_id, caption)
 
 
 def step_caption(message):
