@@ -65,6 +65,37 @@ class CaptionWriterTests(unittest.TestCase):
         self.assertIn("معرفی محصول", prompt)
         self.assertEqual(request["json"]["model"], caption_writer.OPENAI_MODEL)
 
+    @patch.object(caption_writer, "OPENAI_API_KEY", "test-api-key")
+    @patch.object(caption_writer.requests, "post")
+    def test_revision_prompt_includes_previous_caption_and_requested_changes(self, post):
+        post.return_value.ok = True
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {
+            "choices": [{"message": {"content": "نسخهٔ اصلاح‌شده"}}]
+        }
+
+        result = caption_writer.generate_caption(
+            "معرفی محصول",
+            "نمونه کپشن",
+            previous_caption="کپشن پیشنهادی قبلی",
+            revision_instructions="اسم محصول را ابتدای متن بیاور",
+        )
+
+        self.assertEqual(result, "نسخهٔ اصلاح‌شده")
+        messages = post.call_args.kwargs["json"]["messages"]
+        self.assertEqual(messages[2]["content"], "کپشن پیشنهادی قبلی")
+        self.assertIn("اسم محصول را ابتدای متن بیاور", messages[3]["content"])
+        self.assertIn("اصلاح کن", messages[3]["content"])
+
+    @patch.object(caption_writer, "OPENAI_API_KEY", "test-api-key")
+    def test_revision_requires_a_previous_caption(self):
+        with self.assertRaisesRegex(caption_writer.CaptionWriterError, "قبلی"):
+            caption_writer.generate_caption(
+                "موضوع",
+                "نمونه کپشن",
+                revision_instructions="تغییرش بده",
+            )
+
     @patch.object(caption_writer, "OPENAI_API_KEY", None)
     def test_generation_requires_api_key(self):
         with self.assertRaisesRegex(caption_writer.CaptionWriterError, "OPENAI_API_KEY"):

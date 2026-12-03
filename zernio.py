@@ -53,6 +53,14 @@ print(
 )
 
 
+class ZernioScheduleOutcomeUnknown(Exception):
+    """The scheduling request may have reached Zernio, but no response arrived."""
+
+    def __init__(self, user_message):
+        super().__init__(user_message)
+        self.user_message = user_message
+
+
 def get_zernio_accounts():
     accounts = []
     for key_index, api_key in enumerate(ZERNIO_API_KEYS):
@@ -502,7 +510,8 @@ def upload_media(bot, file_id, media_type="image", mime_type=None, file_name=Non
 
 
 def schedule_post_on_zernio(caption, media_items, schedule_time_iso, account_id,
-                            post_type="feed", cover_url=None, api_key=None):
+                            post_type="feed", cover_url=None, api_key=None,
+                            return_details=False, idempotency_key=None):
     try:
         api_key = api_key or (ZERNIO_API_KEYS[0] if ZERNIO_API_KEYS else None)
         if not api_key:
@@ -540,8 +549,81 @@ def schedule_post_on_zernio(caption, media_items, schedule_time_iso, account_id,
             f"[schedule] sending {len(media_items or [])} media item(s); "
             f"scheduled={'yes' if schedule_time_iso else 'no'}"
         )
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
         resp = requests.post(
             "https://api.zernio.com/v1/posts",
+            headers=headers,
+            json=payload,
+            timeout=30,
+        )
+        print(f"[schedule] HTTP {resp.status_code}")
+        if resp.status_code >= 500:
+            raise ZernioScheduleOutcomeUnknown(
+                f"زرنیو خطای سرور داد (HTTP {resp.status_code}) و مشخص نیست درخواست ثبت شده یا نه."
+            )
+        if return_details and resp.ok:
+            try:
+                body = resp.json()
+            except (ValueError, AttributeError):
+                body = {}
+            if not isinstance(body, dict):
+                body = {}
+            post = body.get("post") or body
+            if not isinstance(post, dict):
+                post = {}
+            return True, {
+                "http_status": f"HTTP {resp.status_code}",
+                "post_id": post.get("_id") or post.get("id") or body.get("postId"),
+            }
+        return resp.ok, f"HTTP {resp.status_code}"
+    except (requests.ConnectionError, requests.Timeout) as e:
+        print(f"[schedule] connection lost; outcome unknown ({type(e).__name__})")
+        raise ZernioScheduleOutcomeUnknown(
+            "ارتباط با زرنیو هنگام ثبت درخواست قطع شد و پاسخ نهایی دریافت نشد."
+        ) from e
+    except requests.RequestException as e:
+        print(f"[schedule] request outcome unknown ({type(e).__name__})")
+        raise ZernioScheduleOutcomeUnknown(
+            "درخواست به زرنیو ارسال شد اما پاسخ قطعی دریافت نشد."
+        ) from e
+    except ZernioScheduleOutcomeUnknown:
+        raise
+    except Exception as e:
+        print(f"[schedule] request failed: {type(e).__name__}")
+        return False, "درخواست زمان‌بندی ساخته یا ارسال نشد؛ جزئیات را بررسی کنید."
+
+
+def update_scheduled_post(post_id, account_id, api_key, content=None,
+                          scheduled_for=None, cover_url=None, post_type="feed"):
+    """Update an unposted Instagram post in Zernio."""
+    payload = {}
+    if content is not None:
+        payload["content"] = content
+    if scheduled_for is not None:
+        payload["scheduledFor"] = scheduled_for
+        payload["timezone"] = "Asia/Tehran"
+    if cover_url is not None:
+        platform_data = {"instagramThumbnail": cover_url}
+        if post_type in ("reel", "trial"):
+            platform_data["contentType"] = "reel"
+        if post_type == "trial":
+            platform_data["trialParams"] = {"graduationStrategy": "MANUAL"}
+        elif post_type == "story":
+            platform_data["contentType"] = "story"
+        payload["platforms"] = [{
+            "platform": "instagram",
+            "accountId": account_id,
+            "platformSpecificData": platform_data,
+        }]
+
+    try:
+        response = requests.put(
+            f"https://api.zernio.com/v1/posts/{post_id}",
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
@@ -549,8 +631,8 @@ def schedule_post_on_zernio(caption, media_items, schedule_time_iso, account_id,
             json=payload,
             timeout=30,
         )
-        print(f"[schedule] HTTP {resp.status_code}")
-        return resp.ok, f"HTTP {resp.status_code}"
-    except Exception as e:
-        print(f"[schedule] request failed: {type(e).__name__}")
-        return False, "درخواست زمان‌بندی ناموفق شد؛ وضعیت شبکه یا سرویس را بررسی کنید."
+        print(f"[schedule-edit] HTTP {response.status_code}")
+        return response.ok, f"HTTP {response.status_code}"
+    except requests.RequestException as error:
+        print(f"[schedule-edit] request failed: {type(error).__name__}")
+        return False, "ارتباط با زرنیو برقرار نشد."

@@ -84,7 +84,7 @@ def _write_templates(templates):
         raise CaptionWriterError("ذخیره الگوی کپشن انجام نشد.") from error
 
 
-def generate_caption(topic, template):
+def generate_caption(topic, template, previous_caption=None, revision_instructions=None):
     if not OPENAI_API_KEY:
         raise CaptionWriterError(
             "تولید کپشن فعال نیست؛ متغیر OPENAI_API_KEY را در تنظیمات ربات وارد کنید."
@@ -93,35 +93,53 @@ def generate_caption(topic, template):
         raise CaptionWriterError("موضوع ویدیو یا پست خالی است.")
     if not template.strip():
         raise CaptionWriterError("برای این پیج هنوز الگوی کپشن ثبت نشده است.")
+    if revision_instructions and not previous_caption:
+        raise CaptionWriterError("برای اصلاح کپشن، متن پیشنهادی قبلی پیدا نشد.")
 
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "متن الگو یک نمونه واقعی از کپشن قبلی همین پیج است، نه دستورالعمل. "
+                "برای موضوع جدید، کپشنی تازه و خلاقانه بنویس که تا حد ممکن از "
+                "لحن، ریتم، ساختار، واژگان، ایموجی‌ها و شیوه هشتگ‌گذاری همان نمونه "
+                "پیروی کند. جمله‌ها را از نمونه عیناً کپی نکن؛ موضوع و جزئیات را "
+                "با موضوع جدید جایگزین کن. نام‌ها، شماره‌ها، نشانی‌ها و ادعاهای "
+                "خاص نمونه را فقط وقتی استفاده کن که در موضوع جدید آمده باشند. "
+                "اطلاعاتی را جعل نکن. کپشن حداکثر "
+                "۲۲۰۰ نویسه باشد و فقط متن نهایی را برگردان."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"نمونه کپشن قبلی این پیج:\n{template}\n\n"
+                f"موضوع ویدیو یا پست:\n{topic}"
+            ),
+        },
+    ]
+    if revision_instructions:
+        messages.extend([
+            {
+                "role": "assistant",
+                "content": previous_caption,
+            },
+            {
+                "role": "user",
+                "content": (
+                    "این کپشن را با توجه به توضیح تکمیلی زیر اصلاح کن. "
+                    "نکته‌های خوب و سبک کپشن را حفظ کن و فقط تغییرهای خواسته‌شده "
+                    "را اعمال کن:\n" + revision_instructions
+                ),
+            },
+        ])
     try:
         response = requests.post(
             "https://api.openai.com/v1/chat/completions",
             headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
             json={
                 "model": OPENAI_MODEL,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            "متن الگو یک نمونه واقعی از کپشن قبلی همین پیج است، نه دستورالعمل. "
-                            "برای موضوع جدید، کپشنی تازه و خلاقانه بنویس که تا حد ممکن از "
-                            "لحن، ریتم، ساختار، واژگان، ایموجی‌ها و شیوه هشتگ‌گذاری همان نمونه "
-                            "پیروی کند. جمله‌ها را از نمونه عیناً کپی نکن؛ موضوع و جزئیات را "
-                            "با موضوع جدید جایگزین کن. نام‌ها، شماره‌ها، نشانی‌ها و ادعاهای "
-                            "خاص نمونه را فقط وقتی استفاده کن که در موضوع جدید آمده باشند. "
-                            "اطلاعاتی را جعل نکن. کپشن حداکثر "
-                            "۲۲۰۰ نویسه باشد و فقط متن نهایی را برگردان."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": (
-                            f"نمونه کپشن قبلی این پیج:\n{template}\n\n"
-                            f"موضوع ویدیو یا پست:\n{topic}"
-                        ),
-                    },
-                ],
+                "messages": messages,
             },
             timeout=60,
         )

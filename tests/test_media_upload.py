@@ -257,6 +257,59 @@ class MediaUploadTests(unittest.TestCase):
         self.assertNotIn("zernio-secret", output.getvalue())
 
     @patch("zernio.requests.post")
+    def test_schedule_can_return_remote_id_and_uses_retry_key(self, post):
+        post.return_value = SimpleNamespace(
+            status_code=201,
+            ok=True,
+            json=lambda: {"post": {"_id": "zernio-post-123"}},
+        )
+
+        success, details = zernio.schedule_post_on_zernio(
+            "caption",
+            [{"type": "video", "url": "https://public.example/video.mp4"}],
+            "2026-10-14T12:00:00",
+            "account-id",
+            api_key="zernio-secret",
+            return_details=True,
+            idempotency_key="post-key",
+        )
+
+        self.assertTrue(success)
+        self.assertEqual(details["post_id"], "zernio-post-123")
+        self.assertEqual(post.call_args.kwargs["headers"]["Idempotency-Key"], "post-key")
+
+    @patch("zernio.requests.put")
+    def test_update_scheduled_post_sends_caption_time_and_trial_cover(self, put):
+        put.return_value = SimpleNamespace(status_code=200, ok=True, text="")
+
+        success, status = zernio.update_scheduled_post(
+            "remote-id",
+            "account-id",
+            "zernio-secret",
+            content="کپشن تازه",
+            scheduled_for="2026-10-14T19:00:00",
+            cover_url="https://public.example/cover.jpg",
+            post_type="trial",
+        )
+
+        self.assertTrue(success)
+        self.assertEqual(status, "HTTP 200")
+        self.assertEqual(
+            put.call_args.args[0],
+            "https://api.zernio.com/v1/posts/remote-id",
+        )
+        self.assertEqual(put.call_args.kwargs["json"]["content"], "کپشن تازه")
+        self.assertEqual(put.call_args.kwargs["json"]["scheduledFor"], "2026-10-14T19:00:00")
+        self.assertEqual(
+            put.call_args.kwargs["json"]["platforms"][0]["platformSpecificData"],
+            {
+                "instagramThumbnail": "https://public.example/cover.jpg",
+                "contentType": "reel",
+                "trialParams": {"graduationStrategy": "MANUAL"},
+            },
+        )
+
+    @patch("zernio.requests.post")
     @patch("zernio.subprocess.run")
     def test_oversized_video_uses_pyrogram_and_cleans_temporary_file(self, run, post):
         bot = FakeBot()
@@ -435,6 +488,38 @@ class MediaUploadTests(unittest.TestCase):
 
         self.assertEqual(url, "")
         self.assertIn("اتصال به Supabase برقرار نشد", error)
+
+    @patch(
+        "zernio.requests.post",
+        side_effect=requests.ConnectionError("connection reset"),
+    )
+    def test_schedule_connection_reset_is_reported_as_unknown_outcome(self, post):
+        with self.assertRaises(zernio.ZernioScheduleOutcomeUnknown):
+            zernio.schedule_post_on_zernio(
+                "caption",
+                [{"type": "video", "url": "https://public.example/video.mp4"}],
+                "2026-10-14T12:00:00",
+                "account-id",
+                post_type="trial",
+                api_key="zernio-secret",
+            )
+
+    @patch("zernio.requests.post")
+    def test_schedule_server_error_is_reported_as_unknown_outcome(self, post):
+        post.return_value.status_code = 500
+        post.return_value.ok = False
+
+        with self.assertRaises(zernio.ZernioScheduleOutcomeUnknown) as error:
+            zernio.schedule_post_on_zernio(
+                "caption",
+                [{"type": "video", "url": "https://public.example/video.mp4"}],
+                "2026-10-14T12:00:00",
+                "account-id",
+                post_type="trial",
+                api_key="zernio-secret",
+            )
+
+        self.assertIn("HTTP 500", error.exception.user_message)
 
     def test_non_size_telegram_error_does_not_try_mtproto(self):
         bot = FakeBot()

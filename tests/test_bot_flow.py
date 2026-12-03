@@ -3,7 +3,7 @@ import sys
 import types as python_types
 import unittest
 from datetime import datetime
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 
 class FakeBot:
@@ -54,6 +54,16 @@ class FakeInlineKeyboardMarkup:
         self.keyboard.append(list(buttons))
 
 
+class ImmediateThread:
+    def __init__(self, target, args=(), kwargs=None, **_):
+        self.target = target
+        self.args = args
+        self.kwargs = kwargs or {}
+
+    def start(self):
+        self.target(*self.args, **self.kwargs)
+
+
 def load_bot_module():
     telebot_module = python_types.ModuleType("telebot")
     telebot_module.TeleBot = FakeBot
@@ -68,10 +78,19 @@ def load_bot_module():
     database_module = python_types.ModuleType("database")
     database_module.save_post = lambda *args, **kwargs: None
     database_module.get_user_posts = lambda *args, **kwargs: []
+    database_module.get_user_post = lambda *args, **kwargs: {"status": "uploading"}
     database_module.cancel_post = lambda *args, **kwargs: True
+    database_module.update_post_fields = lambda *args, **kwargs: True
     database_module.update_post_status = lambda *args, **kwargs: True
     zernio_module = python_types.ModuleType("zernio")
+    class ZernioScheduleOutcomeUnknown(Exception):
+        def __init__(self, user_message="request outcome is unknown"):
+            self.user_message = user_message
+            super().__init__(user_message)
+
+    zernio_module.ZernioScheduleOutcomeUnknown = ZernioScheduleOutcomeUnknown
     zernio_module.schedule_post_on_zernio = lambda *args, **kwargs: (True, {})
+    zernio_module.update_scheduled_post = lambda *args, **kwargs: (True, "HTTP 200")
     zernio_module.upload_media = lambda *args, **kwargs: ("url", None)
     zernio_module.get_zernio_accounts = lambda: []
     stubs = {
@@ -92,6 +111,7 @@ bot = load_bot_module()
 class BotFlowTests(unittest.TestCase):
     def setUp(self):
         bot.user_data.clear()
+        bot.post_edit_data.clear()
         bot.media_feedback_timers.clear()
         bot.bot.cleared_chats.clear()
         bot.bot.sent_messages.clear()
@@ -240,7 +260,9 @@ class BotFlowTests(unittest.TestCase):
                 "file_name": "clip.mp4",
                 "message_id": 1,
             }],
+            "account_id": "page-1",
             "schedule_fixed_slot": True,
+            "schedule_iso": "2026-12-04T12:00:00",
         }
         call = python_types.SimpleNamespace(
             message=python_types.SimpleNamespace(
@@ -248,14 +270,29 @@ class BotFlowTests(unittest.TestCase):
             )
         )
 
-        with patch.object(bot, "upload_media", return_value=("", "Safe actionable reason")) as upload:
+        with patch.object(
+            bot, "save_post", return_value={"id": 17, "idempotency_key": "key"}
+        ), patch.object(
+            bot, "get_user_posts", return_value=[]
+        ), patch.object(
+            bot, "get_content_models", return_value=[]
+        ), patch.object(
+            bot, "get_selectable_schedule_slots",
+            return_value=[{"date": "2026-12-04", "hour": 12}],
+        ), patch.object(
+            bot.threading, "Thread", ImmediateThread
+        ), patch.object(
+            bot, "upload_media", return_value=("", "Safe actionable reason")
+        ) as upload:
             bot.cb_confirm(call)
 
         upload.assert_called_once_with(
             bot.bot, "video-id", "video", mime_type="video/mp4",
             file_name="clip.mp4", api_key=None,
         )
-        self.assertIn("Safe actionable reason", bot.bot.sent_messages[-1][1])
+        self.assertTrue(any(
+            "Safe actionable reason" in text for _, text, _ in bot.bot.sent_messages
+        ))
 
     def test_caption_topic_generates_preview_and_keeps_account_template(self):
         user_id = 123
@@ -284,8 +321,62 @@ class BotFlowTests(unittest.TestCase):
             for button in row
         ]
         self.assertEqual(callbacks, [
-            "caption_accept", "caption_edit_generated", "caption_regenerate"
+            "caption_accept", "caption_refine", "caption_edit_generated",
+            "caption_regenerate"
         ])
+
+    def test_caption_refinement_keeps_topic_and_previous_draft(self):
+        user_id = 123
+        bot.user_data[user_id] = {
+            "account_id": "page-1",
+            "account_key_index": 0,
+            "caption_topic": "معرفی محصول",
+            "caption": "پیشنهاد قبلی",
+        }
+
+        with patch.object(
+            bot, "get_caption_template", return_value="نمونهٔ پیج"
+        ), patch.object(
+            bot, "generate_caption", return_value="پیشنهاد اصلاح‌شده"
+        ) as generate:
+            bot.step_caption_revision(
+                self.message(user_id, text="نام محصول را ابتدای کپشن بیاور")
+            )
+
+        generate.assert_called_once_with(
+            "معرفی محصول",
+            "نمونهٔ پیج",
+            previous_caption="پیشنهاد قبلی",
+            revision_instructions="نام محصول را ابتدای کپشن بیاور",
+        )
+        self.assertEqual(bot.user_data[user_id]["caption"], "پیشنهاد اصلاح‌شده")
+        self.assertEqual(
+            bot.user_data[user_id]["caption_revision_instructions"],
+            "نام محصول را ابتدای کپشن بیاور",
+        )
+        self.assertIn("پیشنهاد اصلاح‌شده", bot.bot.sent_messages[-1][1])
+        callbacks = [
+            button.callback_data
+            for row in bot.bot.sent_messages[-1][2]["reply_markup"].keyboard
+            for button in row
+        ]
+        self.assertIn("caption_refine", callbacks)
+
+    def test_caption_preview_offers_refinement_prompt(self):
+        user_id = 123
+        bot.user_data[user_id] = {"caption": "پیشنهاد قبلی"}
+        call = python_types.SimpleNamespace(
+            id="callback",
+            data="caption_refine",
+            message=python_types.SimpleNamespace(
+                chat=python_types.SimpleNamespace(id=user_id), message_id=55
+            ),
+        )
+
+        bot.cb_caption_result(call)
+
+        self.assertIn("اصلاحش می‌کنم", bot.bot.sent_messages[-1][1])
+        self.assertEqual(bot.bot.next_steps[-1][1], bot.step_caption_revision)
 
     def test_template_generation_error_prompts_user_again(self):
         user_id = 123
@@ -349,10 +440,10 @@ class BotFlowTests(unittest.TestCase):
         self.assertEqual(
             [(slot["date"], slot["hour"]) for slot in slots],
             [
+                ("2026-12-04", 12),
+                ("2026-12-04", 19),
                 ("2026-12-07", 12),
                 ("2026-12-07", 19),
-                ("2026-12-09", 12),
-                ("2026-12-09", 19),
             ],
         )
 
@@ -374,7 +465,33 @@ class BotFlowTests(unittest.TestCase):
 
         self.assertEqual(
             [(slot["date"], slot["hour"]) for slot in slots],
-            [("2026-12-07", 19)],
+            [("2026-12-04", 19)],
+        )
+
+    def test_schedule_slots_include_today_and_tomorrow_outside_weekly_days(self):
+        user_id = 123
+        bot.user_data[user_id] = {
+            "account_id": "page-1",
+            "account_name": "پیج فروشگاه",
+        }
+
+        with patch.object(bot, "get_user_posts", return_value=[]), patch.object(
+            bot,
+            "get_schedule_settings",
+            return_value={"weekdays": [0], "hours": [12, 19]},
+        ):
+            slots = bot.get_available_schedule_slots(
+                user_id, "page-1", now=datetime(2026, 12, 4, 10), limit=2
+            )
+
+        self.assertEqual(
+            [(slot["date"], slot["hour"]) for slot in slots],
+            [
+                ("2026-12-04", 12),
+                ("2026-12-04", 19),
+                ("2026-12-05", 12),
+                ("2026-12-05", 19),
+            ],
         )
 
     def test_next_content_model_follows_last_scheduled_model_for_account(self):
@@ -514,6 +631,319 @@ class BotFlowTests(unittest.TestCase):
         self.assertTrue(bot.user_data[user_id]["schedule_fixed_slot"])
         self.assertIn("19:00", bot.user_data[user_id]["schedule_display"])
 
+    def test_schedule_picker_keeps_publish_now_option(self):
+        user_id = 123
+        bot.user_data[user_id] = {
+            "account_id": "page-1",
+            "account_name": "پیج فروشگاه",
+        }
+        with patch.object(bot, "get_user_posts", return_value=[]), patch.object(
+            bot,
+            "get_schedule_settings",
+            return_value={"weekdays": [0, 2, 5], "hours": [12, 19]},
+        ), patch.object(bot, "get_content_models", return_value=[]), patch.object(
+            bot,
+            "tehran_now",
+            return_value=datetime(2026, 12, 4, 10),
+        ):
+            bot.show_publish_picker(user_id)
+
+        callbacks = [
+            button.callback_data
+            for row in bot.bot.sent_messages[-1][2]["reply_markup"].keyboard
+            for button in row
+        ]
+        self.assertEqual(callbacks[0], "publish_now")
+
+    def test_confirm_starts_background_upload_without_waiting(self):
+        user_id = 123
+        bot.user_data[user_id] = {
+            "files": [{"file_id": "video", "type": "video", "message_id": 1}],
+            "account_id": "page-1",
+            "account_name": "پیج فروشگاه",
+            "caption": "کپشن",
+            "schedule_display": "همین الان",
+            "schedule_iso": "2026-12-04T10:30:00",
+            "schedule_publish_now": True,
+            "schedule_fixed_slot": False,
+            "post_type": "feed",
+        }
+        call = python_types.SimpleNamespace(
+            message=python_types.SimpleNamespace(
+                chat=python_types.SimpleNamespace(id=user_id), message_id=55
+            )
+        )
+
+        with patch.object(bot, "get_user_posts", return_value=[]), patch.object(
+            bot, "get_content_models", return_value=[]
+        ), patch.object(
+            bot, "save_post", return_value={"id": 18, "idempotency_key": "key"}
+        ) as save_post, patch.object(
+            bot, "upload_media"
+        ) as upload, patch.object(
+            bot.threading, "Thread"
+        ) as thread:
+            bot.cb_confirm(call)
+
+        upload.assert_not_called()
+        thread.return_value.start.assert_called_once()
+        save_post.assert_called_once_with(
+            user_id,
+            "پیج فروشگاه",
+            "کپشن",
+            "همین الان",
+            account_id="page-1",
+            schedule_iso="2026-12-04T10:30:00",
+            content_model=None,
+            account_key_index=0,
+            status="uploading",
+        )
+        self.assertIn("در پس‌زمینه", bot.bot.sent_messages[-1][1])
+
+    def test_post_list_shows_each_account_and_upload_error(self):
+        message = self.message(123, text="/list_posts")
+        with patch.object(
+            bot,
+            "get_user_posts",
+            return_value=[
+                {
+                    "id": 1,
+                    "account": "پیج اول",
+                    "status": "pending",
+                    "schedule_time": "شنبه 10/12 ساعت 12:00",
+                    "caption": "کپشن اول",
+                    "zernio_post_id": "remote-1",
+                },
+                {
+                    "id": 2,
+                    "account": "پیج دوم",
+                    "status": "failed",
+                    "schedule_time": "دوشنبه 12/12 ساعت 19:00",
+                    "caption": "کپشن دوم",
+                    "error_message": "اتصال به فضای ذخیره‌سازی برقرار نشد",
+                },
+            ],
+        ):
+            bot.cmd_list(message)
+
+        self.assertEqual(len(bot.bot.sent_messages), 2)
+        self.assertIn("پیج اول", bot.bot.sent_messages[0][1])
+        self.assertTrue(any(
+            "تغییر کپشن" in button.text
+            for row in bot.bot.sent_messages[0][2]["reply_markup"].keyboard
+            for button in row
+        ))
+        self.assertIn("پیج دوم", bot.bot.sent_messages[1][1])
+        self.assertIn("اتصال به فضای ذخیره‌سازی", bot.bot.sent_messages[1][1])
+
+    def test_post_edit_steps_queue_caption_time_and_cover_updates(self):
+        user_id = 123
+        post = {"id": 8, "status": "pending", "zernio_post_id": "remote-8"}
+        bot.post_edit_data[user_id] = {"post_id": 8, "type": "caption"}
+        caption_message = self.message(user_id, text="کپشن تازه")
+        with patch.object(bot, "_find_editable_post", return_value=post), patch.object(
+            bot, "_start_post_update"
+        ) as start_update:
+            bot.step_post_caption(caption_message)
+        self.assertEqual(start_update.call_args.args[2], {"content": "کپشن تازه"})
+
+        bot.post_edit_data[user_id] = {"post_id": 8, "type": "time"}
+        time_message = self.message(user_id, text="2026-12-10 19:00")
+        with patch.object(bot, "_find_editable_post", return_value=post), patch.object(
+            bot, "get_user_posts", return_value=[]
+        ), patch.object(
+            bot, "tehran_now", return_value=datetime(2026, 12, 3, 10)
+        ), patch.object(
+            bot, "_start_post_update"
+        ) as start_update:
+            bot.step_post_time(time_message)
+        self.assertEqual(
+            start_update.call_args.args[2]["scheduled_for"],
+            "2026-12-10T19:00:00",
+        )
+
+        bot.post_edit_data[user_id] = {"post_id": 8, "type": "cover"}
+        cover_message = self.message(
+            user_id,
+            photo=[python_types.SimpleNamespace(file_id="cover-file")],
+        )
+        with patch.object(bot, "_find_editable_post", return_value=post), patch.object(
+            bot, "_start_post_update"
+        ) as start_update:
+            bot.step_post_cover(cover_message)
+        self.assertEqual(start_update.call_args.kwargs["cover_file"], "cover-file")
+
+    def test_publish_now_remains_available_when_all_schedule_slots_are_taken(self):
+        user_id = 123
+        bot.user_data[user_id] = {"account_id": "page-1"}
+        with patch.object(
+            bot, "get_available_schedule_slots", return_value=[]
+        ), patch.object(
+            bot, "get_content_models", return_value=[]
+        ):
+            bot.show_publish_picker(user_id)
+
+        markup = bot.bot.sent_messages[-1][2]["reply_markup"]
+        self.assertEqual(markup.keyboard[0][0].callback_data, "publish_now")
+
+    def test_publish_now_sets_tehran_timestamp_and_confirms(self):
+        user_id = 123
+        bot.user_data[user_id] = {"account_id": "page-1"}
+        call = python_types.SimpleNamespace(
+            id="callback",
+            message=python_types.SimpleNamespace(
+                chat=python_types.SimpleNamespace(id=user_id), message_id=55
+            ),
+        )
+        with patch.object(bot, "get_user_posts", return_value=[]), patch.object(
+            bot, "tehran_now", return_value=datetime(2026, 12, 4, 10, 30)
+        ), patch.object(bot, "show_confirm") as show_confirm:
+            bot.cb_publish_now(call)
+
+        self.assertEqual(
+            bot.user_data[user_id]["schedule_iso"], "2026-12-04T10:30:00"
+        )
+        self.assertTrue(bot.user_data[user_id]["schedule_publish_now"])
+        show_confirm.assert_called_once_with(user_id)
+
+    def test_confirm_publishes_now_instead_of_scheduling_for_current_timestamp(self):
+        user_id = 123
+        bot.user_data[user_id] = {
+            "files": [{"file_id": "video", "type": "video", "message_id": 1}],
+            "account_id": "page-1",
+            "account_name": "پیج فروشگاه",
+            "caption": "کپشن",
+            "schedule_display": "همین الان",
+            "schedule_iso": "2026-12-04T10:30:00",
+            "schedule_publish_now": True,
+            "schedule_fixed_slot": False,
+            "post_type": "feed",
+        }
+        call = python_types.SimpleNamespace(
+            message=python_types.SimpleNamespace(
+                chat=python_types.SimpleNamespace(id=user_id), message_id=55
+            )
+        )
+        with patch.object(bot, "get_user_posts", return_value=[]), patch.object(
+            bot,
+            "get_content_models",
+            return_value=[],
+        ), patch.object(
+            bot, "upload_media", return_value=("media-url", "")
+        ), patch.object(
+            bot, "save_post", return_value={"id": 8}
+        ) as save_post, patch.object(
+            bot, "schedule_post_on_zernio", return_value=(True, {})
+        ) as schedule, patch.object(
+            bot.threading, "Thread", ImmediateThread
+        ):
+            bot.cb_confirm(call)
+
+        self.assertEqual(schedule.call_args.args[2], None)
+        save_post.assert_called_once_with(
+            user_id,
+            "پیج فروشگاه",
+            "کپشن",
+            "همین الان",
+            account_id="page-1",
+            schedule_iso="2026-12-04T10:30:00",
+            content_model=None,
+            account_key_index=0,
+            status="uploading",
+        )
+
+    def test_schedule_connection_reset_keeps_post_pending_and_warns_about_duplicate(self):
+        user_id = 123
+        bot.user_data[user_id] = {
+            "files": [{"file_id": "video", "type": "video", "message_id": 1}],
+            "account_id": "page-1",
+            "account_name": "زیبا مهدی",
+            "caption": "کپشن",
+            "schedule_display": "همین الان",
+            "schedule_iso": "2026-12-04T10:30:00",
+            "schedule_publish_now": True,
+            "schedule_fixed_slot": False,
+            "post_type": "trial",
+        }
+        call = python_types.SimpleNamespace(
+            message=python_types.SimpleNamespace(
+                chat=python_types.SimpleNamespace(id=user_id), message_id=55
+            )
+        )
+
+        with patch.object(bot, "get_user_posts", return_value=[]), patch.object(
+            bot, "get_content_models", return_value=[]
+        ), patch.object(
+            bot, "upload_media", return_value=("media-url", "")
+        ), patch.object(
+            bot, "save_post", return_value={"id": 9}
+        ), patch.object(
+            bot,
+            "schedule_post_on_zernio",
+            side_effect=bot.ZernioScheduleOutcomeUnknown(
+                "ارتباط با زرنیو هنگام ثبت درخواست قطع شد و پاسخ نهایی دریافت نشد."
+            ),
+        ), patch.object(
+            bot, "update_post_fields"
+        ) as update_fields, patch.object(
+            bot.threading, "Thread", ImmediateThread
+        ):
+            bot.cb_confirm(call)
+
+        update_fields.assert_any_call(
+            user_id, 9, status="pending", error_message=ANY
+        )
+        self.assertTrue(any(
+            "ممکن است پست در زرنیو ثبت شده باشد" in text
+            for _, text, _ in bot.bot.sent_messages
+        ))
+        self.assertTrue(any(
+            "وضعیت را در زرنیو بررسی کن" in text
+            for _, text, _ in bot.bot.sent_messages
+        ))
+
+    def test_upload_connection_reset_reports_the_stage_without_traceback(self):
+        user_id = 123
+        bot.user_data[user_id] = {
+            "files": [{"file_id": "video", "type": "video", "message_id": 1}],
+            "account_id": "page-1",
+            "account_id": "page-1",
+            "account_name": "پیج فروشگاه",
+            "post_type": "trial",
+            "schedule_publish_now": True,
+            "schedule_iso": "2026-12-04T10:30:00",
+        }
+        call = python_types.SimpleNamespace(
+            message=python_types.SimpleNamespace(
+                chat=python_types.SimpleNamespace(id=user_id), message_id=55
+            )
+        )
+
+        with patch.object(
+            bot, "upload_media", side_effect=bot.requests.ConnectionError("reset")
+        ), patch.object(
+            bot, "get_user_posts", return_value=[]
+        ), patch.object(
+            bot, "get_content_models", return_value=[]
+        ), patch.object(
+            bot, "save_post", return_value={"id": 10, "idempotency_key": "key"}
+        ), patch.object(
+            bot, "update_post_fields"
+        ), patch.object(
+            bot.threading, "Thread", ImmediateThread
+        ), patch("builtins.print") as print_log:
+            bot.cb_confirm(call)
+
+        self.assertTrue(any(
+            "آپلود فایل 1 از 1" in text
+            for _, text, _ in bot.bot.sent_messages
+        ))
+        self.assertTrue(any(
+            "پست به زرنیو ارسال نشده است" in text
+            for _, text, _ in bot.bot.sent_messages
+        ))
+        self.assertNotIn("reset", str(print_log.call_args_list))
+
     def test_confirm_persists_account_slot_and_frees_failed_schedule(self):
         user_id = 123
         bot.user_data[user_id] = {
@@ -526,8 +956,8 @@ class BotFlowTests(unittest.TestCase):
             "account_name": "پیج فروشگاه",
             "caption": "کپشن",
             "content_model": "پست اسلایدی",
-            "schedule_display": "شنبه 5/12 ساعت 19:00",
-            "schedule_iso": "2026-12-05T19:00:00",
+            "schedule_display": "جمعه 4/12 ساعت 19:00",
+            "schedule_iso": "2026-12-04T19:00:00",
             "schedule_fixed_slot": True,
             "post_type": "feed",
         }
@@ -554,22 +984,28 @@ class BotFlowTests(unittest.TestCase):
         ), patch.object(
             bot, "save_post", return_value={"id": 7}
         ) as save_post, patch.object(
-            bot, "schedule_post_on_zernio", return_value=(False, "HTTP 500")
+            bot, "schedule_post_on_zernio", return_value=(False, "HTTP 400")
         ), patch.object(
-            bot, "update_post_status"
-        ) as update_status:
+            bot, "update_post_fields"
+        ) as update_fields, patch.object(
+            bot.threading, "Thread", ImmediateThread
+        ):
             bot.cb_confirm(call)
 
         save_post.assert_called_once_with(
             user_id,
             "پیج فروشگاه",
             "کپشن",
-            "شنبه 5/12 ساعت 19:00",
+            "جمعه 4/12 ساعت 19:00",
             account_id="page-1",
-            schedule_iso="2026-12-05T19:00:00",
+            schedule_iso="2026-12-04T19:00:00",
             content_model="پست اسلایدی",
+            account_key_index=0,
+            status="uploading",
         )
-        update_status.assert_called_once_with(7, "failed", user_id=user_id)
+        update_fields.assert_any_call(
+            user_id, 7, status="failed", error_message=ANY
+        )
 
     def test_start_menu_exposes_caption_and_schedule_settings(self):
         callbacks = [
