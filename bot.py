@@ -25,6 +25,14 @@ from schedule_settings import (
     toggle_hour,
     toggle_weekday,
 )
+from content_models import (
+    ContentModelError,
+    add_content_model,
+    get_content_models,
+    move_content_model,
+    remove_content_model,
+    rename_content_model,
+)
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
@@ -34,6 +42,7 @@ user_data_lock = threading.RLock()
 scheduling_lock = threading.Lock()
 media_feedback_timers = {}
 template_setup_data = {}
+content_model_setup_data = {}
 
 ALLOWED_USERS = [int(x) for x in os.getenv("ALLOWED_USERS", "").split(",") if x.strip()]
 
@@ -60,6 +69,7 @@ def main_menu():
     markup.add(types.InlineKeyboardButton("📅 زمان‌بندی محتوا", callback_data="menu_schedule"))
     markup.add(types.InlineKeyboardButton("✍️ نمونه کپشن هر پیج", callback_data="menu_caption_templates"))
     markup.add(types.InlineKeyboardButton("⚙️ روزها و ساعت‌های انتشار", callback_data="menu_schedule_settings"))
+    markup.add(types.InlineKeyboardButton("🎬 مدل‌های محتوای پیج‌ها", callback_data="menu_content_models"))
     markup.add(
         types.InlineKeyboardButton("📅 لیست پست‌ها", callback_data="menu_list"),
         types.InlineKeyboardButton("🗑 لغو پست", callback_data="menu_cancel")
@@ -151,6 +161,13 @@ def cmd_caption_template(message):
     show_template_account_picker(message.chat.id)
 
 
+@bot.message_handler(commands=['content_models'])
+def cmd_content_models(message):
+    if not check_access(message):
+        return
+    show_content_model_account_picker(message.chat.id)
+
+
 @bot.message_handler(commands=['cancel'])
 def cmd_cancel_flow(message):
     if not check_access(message):
@@ -161,7 +178,8 @@ def cmd_cancel_flow(message):
 
 @bot.callback_query_handler(func=lambda c: c.data in (
     'menu_schedule', 'menu_feed', 'menu_story', 'menu_list', 'menu_cancel',
-    'menu_caption_templates', 'menu_schedule_settings', 'menu_home'
+    'menu_caption_templates', 'menu_schedule_settings', 'menu_content_models',
+    'menu_home'
 ))
 def cb_menu(call):
     user_id = call.message.chat.id
@@ -178,8 +196,12 @@ def cb_menu(call):
         elif call.data == 'menu_schedule_settings':
             bot.delete_message(user_id, call.message.message_id)
             show_schedule_settings(user_id)
+        elif call.data == 'menu_content_models':
+            bot.delete_message(user_id, call.message.message_id)
+            show_content_model_account_picker(user_id)
         elif call.data == 'menu_home':
             bot.delete_message(user_id, call.message.message_id)
+            content_model_setup_data.pop(user_id, None)
             bot.send_message(user_id, "منوی اصلی:", reply_markup=main_menu())
         elif call.data == 'menu_cancel':
             bot.delete_message(user_id, call.message.message_id)
@@ -204,6 +226,7 @@ def clear_user_flow(user_id, expected_data=None):
             return
         _cancel_media_feedback_locked(user_id)
         user_data.pop(user_id, None)
+        content_model_setup_data.pop(user_id, None)
         bot.clear_step_handler_by_chat_id(user_id)
 
 
@@ -627,6 +650,162 @@ def cb_template_delete(call):
     bot.answer_callback_query(call.id)
 
 
+def show_content_model_account_picker(user_id):
+    accounts = get_zernio_accounts()
+    if not accounts:
+        bot.send_message(user_id, "❌ هیچ اکانتی متصل نیست؛ اول پیج را به زرنیو وصل کن.")
+        return
+    markup = types.InlineKeyboardMarkup()
+    for account in accounts:
+        name = account.get("name") or account.get("username") or account.get("_id", "?")
+        key_index = account.get("_zernio_key_index", 0)
+        account_id = account.get("_id", "")
+        markup.add(types.InlineKeyboardButton(
+            f"📱 {name}",
+            callback_data=f"modelacc_{key_index}_{account_id}",
+        ))
+    bot.send_message(user_id, "مدل‌های محتوای کدام پیج را می‌خواهی مدیریت کنی؟", reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("modelacc_"))
+def cb_content_model_account(call):
+    try:
+        user_id = call.message.chat.id
+        _, key_index, account_id = call.data.split("_", 2)
+        key_index = int(key_index)
+        account_name = account_id
+        if call.message.reply_markup:
+            for row in call.message.reply_markup.keyboard:
+                for button in row:
+                    if button.callback_data == call.data:
+                        account_name = button.text[2:]
+        content_model_setup_data[user_id] = {
+            "account_id": account_id,
+            "key_index": key_index,
+            "account_name": account_name,
+        }
+        bot.delete_message(user_id, call.message.message_id)
+        _show_content_model_editor(user_id)
+        bot.answer_callback_query(call.id)
+    except (ValueError, ContentModelError) as error:
+        print(f"[ERROR] cb_content_model_account: {error}")
+        bot.answer_callback_query(call.id, "پیج انتخاب‌شده معتبر نیست.", show_alert=True)
+
+
+def _show_content_model_editor(user_id):
+    account = content_model_setup_data.get(user_id)
+    if not account:
+        bot.send_message(user_id, "این تنظیمات منقضی شده؛ از منوی اصلی دوباره بازش کن.")
+        return
+    try:
+        models = get_content_models(user_id, account["account_id"])
+    except ContentModelError as error:
+        bot.send_message(user_id, f"❌ {error}")
+        return
+
+    markup = types.InlineKeyboardMarkup()
+    for index, name in enumerate(models):
+        controls = [
+            types.InlineKeyboardButton(
+                f"{index + 1}. {name}", callback_data=f"model_info_{index}"
+            ),
+        ]
+        if index:
+            controls.append(types.InlineKeyboardButton("⬆️", callback_data=f"model_move_{index}_-1"))
+        if index < len(models) - 1:
+            controls.append(types.InlineKeyboardButton("⬇️", callback_data=f"model_move_{index}_1"))
+        markup.add(*controls)
+        markup.add(
+            types.InlineKeyboardButton("✏️ تغییر نام", callback_data=f"model_rename_{index}"),
+            types.InlineKeyboardButton("🗑 حذف", callback_data=f"model_delete_{index}"),
+        )
+    markup.add(types.InlineKeyboardButton("➕ افزودن مدل محتوا", callback_data="model_add"))
+    markup.add(types.InlineKeyboardButton("↩️ منوی اصلی", callback_data="menu_home"))
+    names = "\n".join(f"{i + 1}. {name}" for i, name in enumerate(models))
+    description = names or "هنوز مدلی برای این پیج ثبت نشده."
+    bot.send_message(
+        user_id,
+        f"🎬 مدل‌های محتوای «{account['account_name']}»\n\n"
+        f"{description}\n\nترتیب فهرست، ترتیب چرخش انتشار است. "
+        "برای هر پست بعدی مدل مورد انتظار به‌صورت خودکار پیشنهاد می‌شود.",
+        reply_markup=markup,
+    )
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("model_"))
+def cb_content_model_action(call):
+    user_id = call.message.chat.id
+    account = content_model_setup_data.get(user_id)
+    if not account:
+        bot.answer_callback_query(call.id, "تنظیمات منقضی شده است.", show_alert=True)
+        return
+
+    try:
+        parts = call.data.split("_")
+        action = parts[1]
+        if action == "add":
+            _ask_content_model_name(user_id, None)
+            bot.delete_message(user_id, call.message.message_id)
+        elif action in ("rename", "delete"):
+            index = int(parts[2])
+            models = get_content_models(user_id, account["account_id"])
+            if not 0 <= index < len(models):
+                raise ContentModelError("مدل محتوا پیدا نشد؛ منو را دوباره باز کن.")
+            if action == "rename":
+                _ask_content_model_name(user_id, index)
+                bot.delete_message(user_id, call.message.message_id)
+            else:
+                remove_content_model(user_id, account["account_id"], index)
+                bot.delete_message(user_id, call.message.message_id)
+                _show_content_model_editor(user_id)
+        elif action == "move":
+            index, direction = int(parts[2]), int(parts[3])
+            move_content_model(user_id, account["account_id"], index, direction)
+            bot.delete_message(user_id, call.message.message_id)
+            _show_content_model_editor(user_id)
+        elif action == "info":
+            bot.answer_callback_query(call.id, "ترتیب فهرست، ترتیب چرخش انتشار است.")
+            return
+        bot.answer_callback_query(call.id)
+    except (ValueError, ContentModelError) as error:
+        bot.answer_callback_query(call.id, str(error), show_alert=True)
+
+
+def _ask_content_model_name(user_id, index):
+    account = content_model_setup_data[user_id]
+    content_model_setup_data[user_id]["editing_index"] = index
+    message = bot.send_message(
+        user_id,
+        "نام کوتاه مدل محتوا را بفرست؛ مثلاً «ریلز آموزشی» یا «رضایت مراجع».\n"
+        "ترتیب فهرست، ترتیب انتشار است. برای لغو /cancel بزن.",
+    )
+    bot.register_next_step_handler(message, step_content_model_name)
+
+
+def step_content_model_name(message):
+    user_id = message.chat.id
+    if message.text and message.text.strip() == "/cancel":
+        content_model_setup_data.pop(user_id, None)
+        bot.send_message(user_id, "مدیریت مدل محتوا لغو شد.", reply_markup=main_menu())
+        return
+    account = content_model_setup_data.get(user_id)
+    if not account:
+        bot.send_message(user_id, "تنظیمات منقضی شده؛ دوباره از منوی اصلی شروع کن.")
+        return
+    name = (message.text or "").strip()
+    index = account.get("editing_index")
+    try:
+        if index is None:
+            add_content_model(user_id, account["account_id"], name)
+        else:
+            rename_content_model(user_id, account["account_id"], index, name)
+        content_model_setup_data[user_id].pop("editing_index", None)
+        _show_content_model_editor(user_id)
+    except ContentModelError as error:
+        prompt = bot.send_message(user_id, f"❌ {error}\nنام دیگری بفرست یا /cancel بزن.")
+        bot.register_next_step_handler(prompt, step_content_model_name)
+
+
 @bot.callback_query_handler(func=lambda c: c.data.startswith('acc_'))
 def cb_account(call):
     try:
@@ -649,10 +828,91 @@ def cb_account(call):
             user_data[user_id]['caption'] = ''
             show_publish_picker(user_id)
         else:
-            show_caption_mode_picker(user_id)
+            show_content_model_picker(user_id)
     except Exception as e:
         print(f"[ERROR] cb_account: {e}")
         bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
+
+
+def show_content_model_picker(user_id):
+    data = user_data.get(user_id, {})
+    try:
+        models = get_content_models(user_id, data["account_id"])
+    except (ContentModelError, KeyError) as error:
+        bot.send_message(user_id, f"❌ {error}")
+        return
+    if not models:
+        show_caption_mode_picker(user_id)
+        return
+
+    expected = get_expected_content_model(user_id, data["account_id"], models)
+    if len(models) == 1:
+        data["content_model"] = expected
+        show_caption_mode_picker(user_id)
+        return
+
+    markup = types.InlineKeyboardMarkup()
+    for model in models:
+        label = f"✅ بعدی: {model}" if model == expected else model
+        markup.add(types.InlineKeyboardButton(
+            label, callback_data=f"modelpick_{models.index(model)}"))
+    bot.send_message(
+        user_id,
+        f"🎬 مدل بعدی این پیج باید «{expected}» باشد تا ترتیب حفظ شود. انتخابش کن:",
+        reply_markup=markup,
+    )
+
+
+def get_expected_content_model(user_id, account_id, models, posts=None):
+    if not models:
+        return None
+    posts = get_user_posts(user_id) if posts is None else posts
+    data = user_data.get(user_id, {})
+    account_name = data.get("account_name")
+    scheduled_models = []
+    for post in posts:
+        post_account_id = post.get("account_id")
+        if post_account_id:
+            if str(post_account_id) != str(account_id):
+                continue
+        elif post.get("account") != account_name:
+            continue
+        model = post.get("content_model")
+        if model in models:
+            scheduled_models.append((
+                str(post.get("schedule_iso") or post.get("schedule_time") or ""),
+                str(post.get("created_at") or ""),
+                models.index(model),
+            ))
+    if not scheduled_models:
+        return models[0]
+    scheduled_models.sort()
+    next_index = (scheduled_models[-1][2] + 1) % len(models)
+    return models[next_index]
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("modelpick_"))
+def cb_content_model_pick(call):
+    user_id = call.message.chat.id
+    data = user_data.get(user_id, {})
+    try:
+        index = int(call.data.rsplit("_", 1)[1])
+        models = get_content_models(user_id, data["account_id"])
+        if not 0 <= index < len(models):
+            raise ContentModelError("مدل انتخاب‌شده پیدا نشد.")
+        expected = get_expected_content_model(user_id, data["account_id"], models)
+        selected = models[index]
+        if selected != expected:
+            bot.answer_callback_query(
+                call.id, f"برای حفظ ترتیب، مدل بعدی «{expected}» است.", show_alert=True
+            )
+            return
+        data["content_model"] = selected
+        bot.delete_message(user_id, call.message.message_id)
+        bot.answer_callback_query(call.id)
+        show_caption_mode_picker(user_id)
+    except (KeyError, ValueError, ContentModelError) as error:
+        bot.answer_callback_query(call.id, str(error), show_alert=True)
 
 
 def show_caption_mode_picker(user_id):
@@ -854,8 +1114,8 @@ def show_publish_picker(user_id):
         return
 
     try:
-        slots = get_available_schedule_slots(user_id, data.get("account_id"))
-    except ScheduleSettingsError as error:
+        slots = get_selectable_schedule_slots(user_id, data.get("account_id"))
+    except (ScheduleSettingsError, ContentModelError) as error:
         bot.send_message(user_id, f"❌ {error}")
         return
     markup = types.InlineKeyboardMarkup()
@@ -935,6 +1195,14 @@ def get_available_schedule_slots(user_id, account_id, now=None, limit=6):
     return slots
 
 
+def get_selectable_schedule_slots(user_id, account_id):
+    slots = get_available_schedule_slots(user_id, account_id)
+    if len(get_content_models(user_id, account_id)) > 1 and slots:
+        next_date = slots[0]["date"]
+        return [slot for slot in slots if slot["date"] == next_date]
+    return slots
+
+
 def show_custom_publish_picker(user_id):
     """Keep the existing flexible date picker for stories."""
     markup = types.InlineKeyboardMarkup()
@@ -970,7 +1238,7 @@ def cb_slot(call):
             bot.answer_callback_query(call.id, "فرایند زمان‌بندی پیدا نشد.", show_alert=True)
             return
 
-        available = get_available_schedule_slots(
+        available = get_selectable_schedule_slots(
             user_id, data["account_id"])
         if not any(
             slot["date"] == selected_date and slot["hour"] == hour
@@ -992,7 +1260,7 @@ def cb_slot(call):
         bot.delete_message(user_id, call.message.message_id)
         show_confirm(user_id)
         bot.answer_callback_query(call.id)
-    except (ValueError, KeyError) as error:
+    except (ValueError, KeyError, ContentModelError) as error:
         print(f"[ERROR] cb_slot: {error}")
         bot.answer_callback_query(call.id, "اسلات انتخاب‌شده معتبر نیست.", show_alert=True)
 
@@ -1069,6 +1337,8 @@ def show_confirm(user_id):
     lines.append(f"📅 {schedule_display}")
     lines.append(f"📱 {data.get('account_name', '?')}")
     lines.append(f"🎬 {post_type_label} — {media_label}")
+    if data.get("content_model"):
+        lines.append(f"🏷 مدل محتوا: {data['content_model']}")
     lines.append("\nتایید می‌کنی؟")
 
     markup = types.InlineKeyboardMarkup()
@@ -1145,10 +1415,21 @@ def cb_confirm(call):
 
         # Reserve the selected account/day before submitting it to Zernio.
         with scheduling_lock:
+            configured_models = get_content_models(user_id, account_id)
+            if configured_models and data.get("content_model") != get_expected_content_model(
+                user_id, account_id, configured_models
+            ):
+                bot.send_message(
+                    user_id,
+                    "⚠️ ترتیب مدل‌های این پیج در حین آماده‌سازی تغییر کرد. "
+                    "مدل بعدی را دوباره انتخاب کن.",
+                )
+                show_content_model_picker(user_id)
+                return
             if data.get("schedule_fixed_slot") and not any(
                 slot["date"] == schedule_iso[:10]
                 and slot["hour"] == int(schedule_iso[11:13])
-                for slot in get_available_schedule_slots(user_id, account_id)
+                for slot in get_selectable_schedule_slots(user_id, account_id)
             ):
                 bot.send_message(
                     user_id,
@@ -1160,6 +1441,7 @@ def cb_confirm(call):
             post = save_post(
                 user_id, account_name, caption, schedule_display,
                 account_id=account_id, schedule_iso=schedule_iso or None,
+                content_model=data.get("content_model"),
             )
         if not post:
             bot.send_message(
@@ -1246,7 +1528,11 @@ def cmd_list(message):
         return
     text = "📅 پست‌ها:\n\n"
     for p in posts:
-        text += f"🆔 {p['id']} | ⏰ {p['schedule_time']}\n📝 {p['caption'][:40]}...\n" + "─" * 25 + "\n"
+        model = f"🏷 {p['content_model']}\n" if p.get("content_model") else ""
+        text += (
+            f"🆔 {p['id']} | ⏰ {p['schedule_time']}\n"
+            f"{model}📝 {p['caption'][:40]}...\n" + "─" * 25 + "\n"
+        )
     bot.send_message(message.chat.id, text)
 
 

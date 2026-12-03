@@ -377,6 +377,115 @@ class BotFlowTests(unittest.TestCase):
             [("2026-12-07", 19)],
         )
 
+    def test_next_content_model_follows_last_scheduled_model_for_account(self):
+        user_id = 123
+        bot.user_data[user_id] = {
+            "account_id": "page-1",
+            "account_name": "پیج فروشگاه",
+        }
+        posts = [
+            {
+                "account_id": "page-1",
+                "schedule_iso": "2026-12-02T12:00:00",
+                "content_model": "ریلز آموزشی",
+            },
+            {
+                "account_id": "page-1",
+                "schedule_iso": "2026-12-03T12:00:00",
+                "content_model": "پست اسلایدی",
+            },
+            {
+                "account_id": "page-2",
+                "schedule_iso": "2026-12-04T12:00:00",
+                "content_model": "رضایت مراجع",
+            },
+        ]
+
+        with patch.object(bot, "get_user_posts", return_value=posts):
+            expected = bot.get_expected_content_model(
+                user_id,
+                "page-1",
+                ["ریلز آموزشی", "پست اسلایدی", "رضایت مراجع"],
+            )
+
+        self.assertEqual(expected, "رضایت مراجع")
+
+    def test_multi_model_accounts_only_offer_the_next_available_date(self):
+        user_id = 123
+        slots = [
+            {"date": "2026-12-05", "hour": 12},
+            {"date": "2026-12-05", "hour": 19},
+            {"date": "2026-12-07", "hour": 12},
+        ]
+
+        with patch.object(
+            bot, "get_available_schedule_slots", return_value=slots
+        ), patch.object(
+            bot,
+            "get_content_models",
+            return_value=["ریلز آموزشی", "پست اسلایدی", "رضایت مراجع"],
+        ):
+            selectable = bot.get_selectable_schedule_slots(user_id, "page-1")
+
+        self.assertEqual(selectable, slots[:2])
+
+    def test_content_model_picker_only_accepts_the_next_model(self):
+        user_id = 123
+        bot.user_data[user_id] = {"account_id": "page-1"}
+        call = python_types.SimpleNamespace(
+            id="callback",
+            data="modelpick_1",
+            message=python_types.SimpleNamespace(
+                chat=python_types.SimpleNamespace(id=user_id), message_id=55
+            ),
+        )
+
+        with patch.object(
+            bot, "get_content_models", return_value=["ریلز آموزشی", "پست اسلایدی"]
+        ), patch.object(
+            bot, "get_user_posts", return_value=[]
+        ), patch.object(bot, "show_caption_mode_picker") as show_caption:
+            bot.cb_content_model_pick(call)
+
+        self.assertNotIn("content_model", bot.user_data[user_id])
+        self.assertFalse(show_caption.called)
+        self.assertIn("برای حفظ ترتیب", bot.bot.answered_callbacks[-1][1])
+
+    def test_content_model_picker_accepts_the_next_model(self):
+        user_id = 123
+        bot.user_data[user_id] = {"account_id": "page-1"}
+        call = python_types.SimpleNamespace(
+            id="callback",
+            data="modelpick_0",
+            message=python_types.SimpleNamespace(
+                chat=python_types.SimpleNamespace(id=user_id), message_id=55
+            ),
+        )
+
+        with patch.object(
+            bot, "get_content_models", return_value=["ریلز آموزشی", "پست اسلایدی"]
+        ), patch.object(
+            bot, "get_user_posts", return_value=[]
+        ), patch.object(bot, "show_caption_mode_picker") as show_caption:
+            bot.cb_content_model_pick(call)
+
+        self.assertEqual(bot.user_data[user_id]["content_model"], "ریلز آموزشی")
+        show_caption.assert_called_once_with(user_id)
+
+    def test_single_content_model_is_assigned_without_extra_prompt(self):
+        user_id = 123
+        bot.user_data[user_id] = {"account_id": "page-1"}
+
+        with patch.object(
+            bot, "get_content_models", return_value=["فقط ریلز"]
+        ), patch.object(
+            bot, "get_user_posts", return_value=[]
+        ), patch.object(bot, "show_caption_mode_picker") as show_caption:
+            bot.show_content_model_picker(user_id)
+
+        self.assertEqual(bot.user_data[user_id]["content_model"], "فقط ریلز")
+        show_caption.assert_called_once_with(user_id)
+
     def test_schedule_picker_selects_the_chosen_fixed_slot(self):
         user_id = 123
         bot.user_data[user_id] = {
@@ -416,6 +525,7 @@ class BotFlowTests(unittest.TestCase):
             "account_id": "page-1",
             "account_name": "پیج فروشگاه",
             "caption": "کپشن",
+            "content_model": "پست اسلایدی",
             "schedule_display": "شنبه 5/12 ساعت 19:00",
             "schedule_iso": "2026-12-05T19:00:00",
             "schedule_fixed_slot": True,
@@ -428,9 +538,17 @@ class BotFlowTests(unittest.TestCase):
         )
 
         with patch.object(
-            bot, "get_user_posts", return_value=[]
+            bot, "get_user_posts", return_value=[{
+                "account_id": "page-1",
+                "schedule_iso": "2026-12-02T12:00:00",
+                "content_model": "ریلز آموزشی",
+            }]
         ), patch.object(
             bot, "tehran_now", return_value=datetime(2026, 12, 4, 10)
+        ), patch.object(
+            bot,
+            "get_content_models",
+            return_value=["ریلز آموزشی", "پست اسلایدی", "رضایت مراجع"],
         ), patch.object(
             bot, "upload_media", return_value=("media-url", "")
         ), patch.object(
@@ -449,6 +567,7 @@ class BotFlowTests(unittest.TestCase):
             "شنبه 5/12 ساعت 19:00",
             account_id="page-1",
             schedule_iso="2026-12-05T19:00:00",
+            content_model="پست اسلایدی",
         )
         update_status.assert_called_once_with(7, "failed", user_id=user_id)
 
@@ -461,6 +580,7 @@ class BotFlowTests(unittest.TestCase):
 
         self.assertIn("menu_caption_templates", callbacks)
         self.assertIn("menu_schedule_settings", callbacks)
+        self.assertIn("menu_content_models", callbacks)
 
     def test_schedule_settings_screen_shows_current_days_and_times(self):
         with patch.object(

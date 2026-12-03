@@ -31,7 +31,7 @@ def save_posts_to_file(data):
         return False
 
 def save_post(user_id, account, caption, schedule_time, account_id=None,
-              schedule_iso=None):
+              schedule_iso=None, content_model=None):
     """پست رو ذخیره می‌کنه (محلی + Supabase)"""
     try:
         # بارگذاری داده‌های موجود
@@ -50,6 +50,7 @@ def save_post(user_id, account, caption, schedule_time, account_id=None,
             "user_id": user_id,
             "account": account,
             "account_id": account_id,
+            "content_model": content_model,
             "caption": caption,
             "schedule_time": schedule_time,
             "schedule_iso": schedule_iso,
