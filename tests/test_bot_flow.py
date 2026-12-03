@@ -2,6 +2,7 @@ import importlib
 import sys
 import types as python_types
 import unittest
+from datetime import datetime
 from unittest.mock import Mock, patch
 
 
@@ -64,6 +65,7 @@ def load_bot_module():
     database_module.save_post = lambda *args, **kwargs: None
     database_module.get_user_posts = lambda *args, **kwargs: []
     database_module.cancel_post = lambda *args, **kwargs: True
+    database_module.update_post_status = lambda *args, **kwargs: True
     zernio_module = python_types.ModuleType("zernio")
     zernio_module.schedule_post_on_zernio = lambda *args, **kwargs: (True, {})
     zernio_module.upload_media = lambda *args, **kwargs: ("url", None)
@@ -232,7 +234,8 @@ class BotFlowTests(unittest.TestCase):
                 "mime_type": "video/mp4",
                 "file_name": "clip.mp4",
                 "message_id": 1,
-            }]
+            }],
+            "schedule_fixed_slot": True,
         }
         call = python_types.SimpleNamespace(
             message=python_types.SimpleNamespace(
@@ -313,6 +316,115 @@ class BotFlowTests(unittest.TestCase):
 
         generate.assert_not_called()
         self.assertIs(bot.bot.next_steps[-1][1], bot.step_caption_topic)
+
+    def test_schedule_slots_skip_reserved_days_for_the_selected_account(self):
+        user_id = 123
+        bot.user_data[user_id] = {
+            "account_id": "page-1",
+            "account_name": "پیج فروشگاه",
+        }
+        existing_posts = [
+            {
+                "account_id": "page-1",
+                "schedule_iso": "2026-12-05T12:00:00",
+                "status": "pending",
+            },
+            {
+                "account_id": "page-2",
+                "schedule_iso": "2026-12-07T12:00:00",
+                "status": "pending",
+            },
+        ]
+
+        with patch.object(bot, "get_user_posts", return_value=existing_posts):
+            slots = bot.get_available_schedule_slots(
+                user_id, "page-1", now=datetime(2026, 12, 4, 10), limit=2
+            )
+
+        self.assertEqual(
+            [(slot["date"], slot["hour"]) for slot in slots],
+            [
+                ("2026-12-07", 12),
+                ("2026-12-07", 19),
+                ("2026-12-09", 12),
+                ("2026-12-09", 19),
+            ],
+        )
+
+    def test_schedule_picker_selects_the_chosen_fixed_slot(self):
+        user_id = 123
+        bot.user_data[user_id] = {
+            "files": [{"file_id": "video", "type": "video"}],
+            "account_id": "page-1",
+            "account_name": "پیج فروشگاه",
+        }
+        call = python_types.SimpleNamespace(
+            id="callback",
+            data="slot_2026-12-05_19",
+            message=python_types.SimpleNamespace(
+                chat=python_types.SimpleNamespace(id=user_id), message_id=55
+            ),
+        )
+
+        with patch.object(
+            bot, "get_user_posts", return_value=[]
+        ), patch.object(
+            bot, "tehran_now", return_value=datetime(2026, 12, 4, 10)
+        ):
+            bot.cb_slot(call)
+
+        self.assertEqual(
+            bot.user_data[user_id]["schedule_iso"], "2026-12-05T19:00:00"
+        )
+        self.assertTrue(bot.user_data[user_id]["schedule_fixed_slot"])
+        self.assertIn("19:00", bot.user_data[user_id]["schedule_display"])
+
+    def test_confirm_persists_account_slot_and_frees_failed_schedule(self):
+        user_id = 123
+        bot.user_data[user_id] = {
+            "files": [{
+                "file_id": "video",
+                "type": "video",
+                "message_id": 1,
+            }],
+            "account_id": "page-1",
+            "account_name": "پیج فروشگاه",
+            "caption": "کپشن",
+            "schedule_display": "شنبه 5/12 ساعت 19:00",
+            "schedule_iso": "2026-12-05T19:00:00",
+            "schedule_fixed_slot": True,
+            "post_type": "feed",
+        }
+        call = python_types.SimpleNamespace(
+            message=python_types.SimpleNamespace(
+                chat=python_types.SimpleNamespace(id=user_id), message_id=55
+            )
+        )
+
+        with patch.object(
+            bot, "get_user_posts", return_value=[]
+        ), patch.object(
+            bot, "tehran_now", return_value=datetime(2026, 12, 4, 10)
+        ), patch.object(
+            bot, "upload_media", return_value=("media-url", "")
+        ), patch.object(
+            bot, "save_post", return_value={"id": 7}
+        ) as save_post, patch.object(
+            bot, "schedule_post_on_zernio", return_value=(False, "HTTP 500")
+        ), patch.object(
+            bot, "update_post_status"
+        ) as update_status:
+            bot.cb_confirm(call)
+
+        save_post.assert_called_once_with(
+            user_id,
+            "پیج فروشگاه",
+            "کپشن",
+            "شنبه 5/12 ساعت 19:00",
+            account_id="page-1",
+            schedule_iso="2026-12-05T19:00:00",
+        )
+        update_status.assert_called_once_with(7, "failed", user_id=user_id)
 
 
 if __name__ == "__main__":

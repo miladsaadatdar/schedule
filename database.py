@@ -25,10 +25,13 @@ def save_posts_to_file(data):
     try:
         with open(DB_FILE, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+        return True
     except Exception as e:
         print(f"[ERROR] خطا در ذخیره فایل: {e}")
+        return False
 
-def save_post(user_id, account, caption, schedule_time):
+def save_post(user_id, account, caption, schedule_time, account_id=None,
+              schedule_iso=None):
     """پست رو ذخیره می‌کنه (محلی + Supabase)"""
     try:
         # بارگذاری داده‌های موجود
@@ -46,8 +49,10 @@ def save_post(user_id, account, caption, schedule_time):
             "id": post_id,
             "user_id": user_id,
             "account": account,
+            "account_id": account_id,
             "caption": caption,
             "schedule_time": schedule_time,
+            "schedule_iso": schedule_iso,
             "status": "pending",
             "created_at": datetime.now().isoformat()
         }
@@ -56,7 +61,8 @@ def save_post(user_id, account, caption, schedule_time):
         posts[user_id_str].append(new_post)
 
         # ذخیره در فایل
-        save_posts_to_file(posts)
+        if not save_posts_to_file(posts):
+            return None
 
         print(f"[SUCCESS] پست {post_id} برای کاربر {user_id} ذخیره شد")
 
@@ -129,12 +135,17 @@ def cancel_post(post_id):
         print(f"[ERROR] خطا در لغو: {e}")
         return False
 
-def update_post_status(post_id, status):
+def update_post_status(post_id, status, user_id=None):
     """وضعیت پست رو تغییر می‌ده"""
     try:
         posts = load_posts_from_file()
 
-        for user_id_str, user_posts in posts.items():
+        if user_id is not None:
+            scoped_posts = [(str(user_id), posts.get(str(user_id), []))]
+        else:
+            scoped_posts = posts.items()
+
+        for user_id_str, user_posts in scoped_posts:
             for post in user_posts:
                 if post['id'] == post_id:
                     post['status'] = status

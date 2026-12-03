@@ -4,12 +4,12 @@ import threading
 
 import telebot
 from telebot import types
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from dotenv import load_dotenv
 
 load_dotenv()
 
-from database import save_post, get_user_posts, cancel_post
+from database import save_post, get_user_posts, cancel_post, update_post_status
 from zernio import schedule_post_on_zernio, upload_media, get_zernio_accounts
 from caption_writer import (
     CaptionWriterError,
@@ -24,6 +24,7 @@ bot = telebot.TeleBot(TELEGRAM_TOKEN)
 
 user_data = {}
 user_data_lock = threading.RLock()
+scheduling_lock = threading.Lock()
 media_feedback_timers = {}
 template_setup_data = {}
 
@@ -36,6 +37,8 @@ def tehran_now():
 
 FARSI_DAYS = {0: 'دوشنبه', 1: 'سه‌شنبه', 2: 'چهارشنبه',
               3: 'پنج‌شنبه', 4: 'جمعه', 5: 'شنبه', 6: 'یکشنبه'}
+PUBLISH_DAYS = {5, 0, 2}
+PUBLISH_HOURS = (12, 19)
 
 
 def check_access(message):
@@ -775,6 +778,90 @@ def step_caption(message):
 # ─── زمان‌بندی ───
 
 def show_publish_picker(user_id):
+    data = user_data.get(user_id, {})
+    if data.get("post_type") == "story":
+        show_custom_publish_picker(user_id)
+        return
+
+    slots = get_available_schedule_slots(user_id, data.get("account_id"))
+    markup = types.InlineKeyboardMarkup()
+    if slots:
+        suggested_slot = slots[0]
+        slots_by_date = {}
+        for slot in slots:
+            slots_by_date.setdefault(slot["date"], []).append(slot["hour"])
+        for day, hours in slots_by_date.items():
+            slot_date = date.fromisoformat(day)
+            day_label = f"{FARSI_DAYS[slot_date.weekday()]} {slot_date.day}/{slot_date.month}"
+            buttons = []
+            for hour in hours:
+                label = f"{day_label} - {hour:02d}:00"
+                if day == suggested_slot["date"] and hour == suggested_slot["hour"]:
+                    label = f"✅ پیشنهاد: {label}"
+                buttons.append(types.InlineKeyboardButton(
+                    label, callback_data=f"slot_{day}_{hour:02d}"))
+            markup.add(*buttons)
+
+    if slots:
+        bot.send_message(
+            user_id,
+            "📅 نزدیک‌ترین روز خالی برای این پیج بالاتر پیشنهاد شده؛ "
+            "روزهای شنبه، دوشنبه و چهارشنبه و ساعت‌های ۱۲ یا ۱۹:",
+            reply_markup=markup,
+        )
+    else:
+        bot.send_message(
+            user_id,
+            "❌ در ۱۲ هفتهٔ آینده اسلات خالی پیدا نشد.",
+            reply_markup=markup,
+        )
+
+
+def get_available_schedule_slots(user_id, account_id, now=None, limit=6):
+    """Return upcoming weekly slots on dates with no pending post for this account."""
+    now = (now or tehran_now()).replace(tzinfo=None)
+    posts = get_user_posts(user_id)
+    data = user_data.get(user_id, {})
+    account_name = data.get("account_name")
+    reserved_dates = set()
+
+    for post in posts:
+        post_account_id = post.get("account_id")
+        if post_account_id:
+            if str(post_account_id) != str(account_id):
+                continue
+        elif post.get("account") != account_name:
+            continue
+
+        schedule_value = post.get("schedule_iso") or post.get("schedule_time", "")
+        try:
+            reserved_dates.add(date.fromisoformat(str(schedule_value)[:10]))
+        except ValueError:
+            continue
+
+    slots = []
+    for day_offset in range(84):
+        candidate_date = now.date() + timedelta(days=day_offset)
+        if candidate_date.weekday() not in PUBLISH_DAYS:
+            continue
+        if candidate_date in reserved_dates:
+            continue
+        for hour in PUBLISH_HOURS:
+            candidate_time = datetime.combine(candidate_date, time(hour=hour))
+            if candidate_time <= now:
+                continue
+            slots.append({
+                "date": candidate_date.isoformat(),
+                "hour": hour,
+                "schedule_iso": f"{candidate_date.isoformat()}T{hour:02d}:00:00",
+            })
+        if len({slot["date"] for slot in slots}) >= limit:
+            break
+    return slots
+
+
+def show_custom_publish_picker(user_id):
+    """Keep the existing flexible date picker for stories."""
     markup = types.InlineKeyboardMarkup()
     markup.add(types.InlineKeyboardButton("⚡ همین الان", callback_data="day_now"))
 
@@ -789,26 +876,73 @@ def show_publish_picker(user_id):
         callback_data=f"day_{tomorrow.strftime('%Y-%m-%d')}"))
 
     for i in range(2, 8):
-        date = now + timedelta(days=i)
+        candidate = now + timedelta(days=i)
         markup.add(types.InlineKeyboardButton(
-            f"{FARSI_DAYS[date.weekday()]} {date.day}/{date.month}",
-            callback_data=f"day_{date.strftime('%Y-%m-%d')}"))
+            f"{FARSI_DAYS[candidate.weekday()]} {candidate.day}/{candidate.month}",
+            callback_data=f"day_{candidate.strftime('%Y-%m-%d')}"))
 
-    bot.send_message(user_id, "📅 کی پست بشه؟", reply_markup=markup)
+    bot.send_message(user_id, "📅 کی استوری بشه؟", reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("slot_"))
+def cb_slot(call):
+    user_id = call.message.chat.id
+    try:
+        _, selected_date, hour_text = call.data.split("_", 2)
+        hour = int(hour_text)
+        data = user_data.get(user_id)
+        if not data or not data.get("account_id"):
+            bot.answer_callback_query(call.id, "فرایند زمان‌بندی پیدا نشد.", show_alert=True)
+            return
+
+        available = get_available_schedule_slots(
+            user_id, data["account_id"])
+        if not any(
+            slot["date"] == selected_date and slot["hour"] == hour
+            for slot in available
+        ):
+            bot.answer_callback_query(
+                call.id, "این اسلات دیگر خالی نیست؛ گزینه‌های به‌روز را ببین.", show_alert=True)
+            bot.delete_message(user_id, call.message.message_id)
+            show_publish_picker(user_id)
+            return
+
+        slot_date = date.fromisoformat(selected_date)
+        data["schedule_display"] = (
+            f"{FARSI_DAYS[slot_date.weekday()]} {slot_date.day}/{slot_date.month} "
+            f"ساعت {hour:02d}:00"
+        )
+        data["schedule_iso"] = f"{selected_date}T{hour:02d}:00:00"
+        data["schedule_fixed_slot"] = True
+        bot.delete_message(user_id, call.message.message_id)
+        show_confirm(user_id)
+        bot.answer_callback_query(call.id)
+    except (ValueError, KeyError) as error:
+        print(f"[ERROR] cb_slot: {error}")
+        bot.answer_callback_query(call.id, "اسلات انتخاب‌شده معتبر نیست.", show_alert=True)
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith('day_'))
 def cb_day(call):
     try:
         user_id = call.message.chat.id
+        data = user_data.get(user_id, {})
+        if call.data == "day_now" and data.get("post_type") != "story":
+            bot.delete_message(user_id, call.message.message_id)
+            show_publish_picker(user_id)
+            bot.answer_callback_query(
+                call.id, "برای پست‌ها فقط اسلات‌های هفتگی قابل انتخاب هستند.")
+            return
         bot.delete_message(user_id, call.message.message_id)
 
         if call.data == "day_now":
             user_data[user_id]['schedule_display'] = "همین الان"
             user_data[user_id]['schedule_iso'] = None
+            user_data[user_id]['schedule_fixed_slot'] = False
             show_confirm(user_id)
         else:
             user_data[user_id]['selected_date'] = call.data.replace('day_', '')
+            user_data[user_id]['schedule_fixed_slot'] = False
             show_time_picker(user_id, user_data[user_id]['selected_date'])
     except Exception as e:
         print(f"[ERROR] cb_day: {e}")
@@ -837,6 +971,7 @@ def cb_time(call):
 
         user_data[user_id]['schedule_display'] = f"{selected_date} ساعت {hour}:00"
         user_data[user_id]['schedule_iso'] = f"{selected_date}T{hour}:00:00"
+        user_data[user_id]['schedule_fixed_slot'] = False
 
         bot.delete_message(user_id, call.message.message_id)
         show_confirm(user_id)
@@ -883,6 +1018,14 @@ def cb_confirm(call):
         if not files:
             bot.send_message(user_id, "❌ فایلی نیست! از اول شروع کن.")
             return
+        if data.get("post_type", "feed") != "story" and not data.get(
+            "schedule_fixed_slot"
+        ):
+            bot.send_message(
+                user_id, "برای پست‌ها باید یکی از اسلات‌های هفتگی را انتخاب کنی."
+            )
+            show_publish_picker(user_id)
+            return
 
         caption = data.get('caption', '')
         schedule_display = data.get('schedule_display', '')
@@ -925,8 +1068,29 @@ def cb_confirm(call):
 
         bot.send_message(user_id, "⏳ در حال زمان‌بندی...")
 
-        # ذخیره در دیتابیس
-        post = save_post(user_id, account_name, caption, schedule_display)
+        # Reserve the selected account/day before submitting it to Zernio.
+        with scheduling_lock:
+            if data.get("schedule_fixed_slot") and not any(
+                slot["date"] == schedule_iso[:10]
+                and slot["hour"] == int(schedule_iso[11:13])
+                for slot in get_available_schedule_slots(user_id, account_id)
+            ):
+                bot.send_message(
+                    user_id,
+                    "⚠️ این روز برای این پیج در همین فاصله زمان‌بندی شد. "
+                    "یک اسلات خالی دیگر انتخاب کن.",
+                )
+                show_publish_picker(user_id)
+                return
+            post = save_post(
+                user_id, account_name, caption, schedule_display,
+                account_id=account_id, schedule_iso=schedule_iso or None,
+            )
+        if not post:
+            bot.send_message(
+                user_id, "❌ ثبت زمان‌بندی انجام نشد؛ پست به زرنیو فرستاده نشد."
+            )
+            return
 
         # استوری‌ها باید به‌صورت جداگانه ارسال شوند.
         # هر فایل = یک استوری، با همان ترتیب دریافت‌شده.
@@ -954,6 +1118,8 @@ def cb_confirm(call):
 📅 {schedule_display}
 📎 ترتیب فایل‌ها حفظ شد."""
                 )
+            elif successes == 0:
+                update_post_status(post["id"], "failed", user_id=user_id)
             else:
                 bot.send_message(
                     user_id,
@@ -974,6 +1140,7 @@ def cb_confirm(call):
 📱 {account_name}
 📅 {schedule_display}""")
             else:
+                update_post_status(post["id"], "failed", user_id=user_id)
                 print(f"[ERROR] schedule failed: {response}")
                 bot.send_message(user_id, "⚠️ مشکل در زمان‌بندی! دوباره تلاش کن.")
 
