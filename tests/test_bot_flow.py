@@ -12,6 +12,7 @@ class FakeBot:
         self.sent_messages = []
         self.next_steps = []
         self.answered_callbacks = []
+        self.edited_markups = []
 
     def message_handler(self, *args, **kwargs):
         return lambda handler: handler
@@ -28,6 +29,9 @@ class FakeBot:
 
     def delete_message(self, chat_id, message_id):
         pass
+
+    def edit_message_reply_markup(self, chat_id, message_id, reply_markup=None):
+        self.edited_markups.append((chat_id, message_id, reply_markup))
 
     def register_next_step_handler(self, message, handler, *args):
         self.next_steps.append((message, handler, args))
@@ -93,6 +97,7 @@ class BotFlowTests(unittest.TestCase):
         bot.bot.sent_messages.clear()
         bot.bot.next_steps.clear()
         bot.bot.answered_callbacks.clear()
+        bot.bot.edited_markups.clear()
 
     def message(self, user_id, text=None, photo=None, video=None, document=None):
         return python_types.SimpleNamespace(
@@ -351,6 +356,27 @@ class BotFlowTests(unittest.TestCase):
             ],
         )
 
+    def test_schedule_slots_follow_user_day_and_hour_settings(self):
+        user_id = 123
+        bot.user_data[user_id] = {
+            "account_id": "page-1",
+            "account_name": "پیج فروشگاه",
+        }
+
+        with patch.object(bot, "get_user_posts", return_value=[]), patch.object(
+            bot,
+            "get_schedule_settings",
+            return_value={"weekdays": [0], "hours": [19]},
+        ):
+            slots = bot.get_available_schedule_slots(
+                user_id, "page-1", now=datetime(2026, 12, 4, 10), limit=1
+            )
+
+        self.assertEqual(
+            [(slot["date"], slot["hour"]) for slot in slots],
+            [("2026-12-07", 19)],
+        )
+
     def test_schedule_picker_selects_the_chosen_fixed_slot(self):
         user_id = 123
         bot.user_data[user_id] = {
@@ -425,6 +451,34 @@ class BotFlowTests(unittest.TestCase):
             schedule_iso="2026-12-05T19:00:00",
         )
         update_status.assert_called_once_with(7, "failed", user_id=user_id)
+
+    def test_start_menu_exposes_caption_and_schedule_settings(self):
+        callbacks = [
+            button.callback_data
+            for row in bot.main_menu().keyboard
+            for button in row
+        ]
+
+        self.assertIn("menu_caption_templates", callbacks)
+        self.assertIn("menu_schedule_settings", callbacks)
+
+    def test_schedule_settings_screen_shows_current_days_and_times(self):
+        with patch.object(
+            bot,
+            "get_schedule_settings",
+            return_value={"weekdays": [0, 2, 5], "hours": [12, 19]},
+        ):
+            bot.show_schedule_settings(123)
+
+        keyboard = bot.bot.sent_messages[-1][2]["reply_markup"].keyboard
+        callbacks = [button.callback_data for row in keyboard for button in row]
+        self.assertEqual(callbacks[:7], [
+            "publish_day_0", "publish_day_1", "publish_day_2",
+            "publish_day_3", "publish_day_4", "publish_day_5", "publish_day_6",
+        ])
+        self.assertEqual(callbacks[-3:], [
+            "publish_hour_12", "publish_hour_19", "menu_home"
+        ])
 
 
 if __name__ == "__main__":

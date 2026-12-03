@@ -18,6 +18,13 @@ from caption_writer import (
     get_caption_template,
     set_caption_template,
 )
+from schedule_settings import (
+    DEFAULT_HOURS,
+    ScheduleSettingsError,
+    get_schedule_settings,
+    toggle_hour,
+    toggle_weekday,
+)
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
@@ -37,8 +44,6 @@ def tehran_now():
 
 FARSI_DAYS = {0: 'دوشنبه', 1: 'سه‌شنبه', 2: 'چهارشنبه',
               3: 'پنج‌شنبه', 4: 'جمعه', 5: 'شنبه', 6: 'یکشنبه'}
-PUBLISH_DAYS = {5, 0, 2}
-PUBLISH_HOURS = (12, 19)
 
 
 def check_access(message):
@@ -53,7 +58,8 @@ def check_access(message):
 def main_menu():
     markup = types.InlineKeyboardMarkup()
     markup.add(types.InlineKeyboardButton("📅 زمان‌بندی محتوا", callback_data="menu_schedule"))
-    markup.add(types.InlineKeyboardButton("🎨 الگوهای کپشن", callback_data="menu_caption_templates"))
+    markup.add(types.InlineKeyboardButton("✍️ نمونه کپشن هر پیج", callback_data="menu_caption_templates"))
+    markup.add(types.InlineKeyboardButton("⚙️ روزها و ساعت‌های انتشار", callback_data="menu_schedule_settings"))
     markup.add(
         types.InlineKeyboardButton("📅 لیست پست‌ها", callback_data="menu_list"),
         types.InlineKeyboardButton("🗑 لغو پست", callback_data="menu_cancel")
@@ -155,7 +161,7 @@ def cmd_cancel_flow(message):
 
 @bot.callback_query_handler(func=lambda c: c.data in (
     'menu_schedule', 'menu_feed', 'menu_story', 'menu_list', 'menu_cancel',
-    'menu_caption_templates'
+    'menu_caption_templates', 'menu_schedule_settings', 'menu_home'
 ))
 def cb_menu(call):
     user_id = call.message.chat.id
@@ -169,6 +175,12 @@ def cb_menu(call):
         elif call.data == 'menu_caption_templates':
             bot.delete_message(user_id, call.message.message_id)
             show_template_account_picker(user_id)
+        elif call.data == 'menu_schedule_settings':
+            bot.delete_message(user_id, call.message.message_id)
+            show_schedule_settings(user_id)
+        elif call.data == 'menu_home':
+            bot.delete_message(user_id, call.message.message_id)
+            bot.send_message(user_id, "منوی اصلی:", reply_markup=main_menu())
         elif call.data == 'menu_cancel':
             bot.delete_message(user_id, call.message.message_id)
             cmd_cancel(call.message)
@@ -474,7 +486,7 @@ def show_template_account_picker(user_id):
         markup.add(types.InlineKeyboardButton(
             label, callback_data=f"templateacc_{key_index}_{acc_id}"
         ))
-    bot.send_message(user_id, "الگوی کپشن کدام پیج را می‌خواهی تنظیم کنی؟", reply_markup=markup)
+    bot.send_message(user_id, "نمونهٔ کپشن کدام پیج را می‌خواهی مدیریت کنی؟", reply_markup=markup)
 
 
 def _show_template_editor(user_id, account_id, key_index, account_name):
@@ -499,7 +511,7 @@ def _show_template_editor(user_id, account_id, key_index, account_name):
             "🗑 حذف الگو", callback_data=f"template_delete_{key_index}_{account_id}"
         ))
     text = f"📱 {account_name}\n"
-    text += f"\nالگوی فعلی:\n{template}" if template else "\nبرای این پیج هنوز الگویی ثبت نشده."
+    text += f"\nنمونهٔ ذخیره‌شده:\n{template}" if template else "\nبرای این پیج هنوز نمونهٔ کپشنی ذخیره نشده."
     bot.send_message(user_id, text, reply_markup=markup)
 
 
@@ -537,9 +549,9 @@ def cb_template_edit(call):
     bot.delete_message(user_id, call.message.message_id)
     message = bot.send_message(
         user_id,
-        "الگوی کپشن این پیج را بفرست.\n"
-        "مثلاً: فارسی و صمیمی بنویس، کوتاه باشد و آخرش ۳ هشتگ مرتبط بیاور.\n"
-        "می‌توانی لحن، ترتیب متن، میزان ایموجی و هشتگ یا محدودیت‌ها را توضیح بدهی.\n"
+        "یک نمونه از کپشن‌های قبلی این پیج را که دوست داری شبیه آن بنویسم بفرست.\n"
+        "من از لحن و سبک همین متن الگو می‌گیرم و برای موضوع‌های جدید، کپشن تازه و خلاقانه می‌نویسم؛ "
+        "لازم نیست روش نوشتن را توضیح بدهی.\n"
         "برای لغو /cancel بزن.",
     )
     bot.register_next_step_handler(
@@ -575,7 +587,7 @@ def step_caption_template(message, account_id, key_index, account_name):
         )
         return
     template_setup_data.pop(user_id, None)
-    bot.send_message(user_id, f"✅ الگوی کپشن برای {account_name} ذخیره شد.")
+    bot.send_message(user_id, f"✅ نمونهٔ کپشن برای {account_name} ذخیره شد.")
     data = user_data.get(user_id, {})
     if (
         data.get("awaiting_caption_template")
@@ -585,7 +597,7 @@ def step_caption_template(message, account_id, key_index, account_name):
         data.pop("awaiting_caption_template", None)
         _ask_caption_topic(user_id)
     else:
-        bot.send_message(user_id, "برای تغییر یا تنظیم الگوی پیج دیگری از منو استفاده کن.",
+        bot.send_message(user_id, "برای مدیریت نمونهٔ کپشن پیج دیگری از منو استفاده کن.",
                          reply_markup=main_menu())
 
 
@@ -611,7 +623,7 @@ def cb_template_delete(call):
         return
     template_setup_data.pop(user_id, None)
     bot.delete_message(user_id, call.message.message_id)
-    bot.send_message(user_id, "✅ الگوی این پیج حذف شد.", reply_markup=main_menu())
+    bot.send_message(user_id, "✅ نمونهٔ کپشن این پیج حذف شد.", reply_markup=main_menu())
     bot.answer_callback_query(call.id)
 
 
@@ -775,6 +787,64 @@ def step_caption(message):
     show_publish_picker(user_id)
 
 
+def show_schedule_settings(user_id):
+    try:
+        settings = get_schedule_settings(user_id)
+    except ScheduleSettingsError as error:
+        bot.send_message(user_id, f"❌ {error}")
+        return
+
+    bot.send_message(
+        user_id,
+        "⚙️ تنظیم برنامهٔ انتشار\n\n"
+        "روزها و ساعت‌های فعال برای زمان‌بندی پست، ریلز و ترایال را انتخاب کن. "
+        "برای هر پیج در هر روز فقط یک محتوا زمان‌بندی می‌شود. "
+        "استوری‌ها از این برنامه پیروی نمی‌کنند.",
+        reply_markup=_schedule_settings_markup(settings),
+    )
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith(
+    ("publish_day_", "publish_hour_")
+))
+def cb_schedule_setting(call):
+    user_id = call.message.chat.id
+    try:
+        setting_type, value_text = call.data.rsplit("_", 1)
+        value = int(value_text)
+        if setting_type == "publish_day":
+            settings = toggle_weekday(user_id, value)
+        else:
+            settings = toggle_hour(user_id, value)
+        bot.answer_callback_query(call.id, "تنظیمات ذخیره شد.")
+        bot.edit_message_reply_markup(
+            user_id,
+            call.message.message_id,
+            reply_markup=_schedule_settings_markup(settings),
+        )
+    except (ValueError, ScheduleSettingsError) as error:
+        bot.answer_callback_query(call.id, str(error), show_alert=True)
+
+
+def _schedule_settings_markup(settings):
+    markup = types.InlineKeyboardMarkup()
+    for weekday in range(7):
+        selected = weekday in settings["weekdays"]
+        markup.add(types.InlineKeyboardButton(
+            f"{'✅' if selected else '⬜️'} {FARSI_DAYS[weekday]}",
+            callback_data=f"publish_day_{weekday}",
+        ))
+    markup.add(*[
+        types.InlineKeyboardButton(
+            f"{'✅' if hour in settings['hours'] else '⬜️'} ساعت {hour:02d}:00",
+            callback_data=f"publish_hour_{hour}",
+        )
+        for hour in DEFAULT_HOURS
+    ])
+    markup.add(types.InlineKeyboardButton("↩️ منوی اصلی", callback_data="menu_home"))
+    return markup
+
+
 # ─── زمان‌بندی ───
 
 def show_publish_picker(user_id):
@@ -783,7 +853,11 @@ def show_publish_picker(user_id):
         show_custom_publish_picker(user_id)
         return
 
-    slots = get_available_schedule_slots(user_id, data.get("account_id"))
+    try:
+        slots = get_available_schedule_slots(user_id, data.get("account_id"))
+    except ScheduleSettingsError as error:
+        bot.send_message(user_id, f"❌ {error}")
+        return
     markup = types.InlineKeyboardMarkup()
     if slots:
         suggested_slot = slots[0]
@@ -805,8 +879,8 @@ def show_publish_picker(user_id):
     if slots:
         bot.send_message(
             user_id,
-            "📅 نزدیک‌ترین روز خالی برای این پیج بالاتر پیشنهاد شده؛ "
-            "روزهای شنبه، دوشنبه و چهارشنبه و ساعت‌های ۱۲ یا ۱۹:",
+            "📅 نزدیک‌ترین اسلات خالی همان پیج پیشنهاد شده است. "
+            "روزها و ساعت‌ها را از ⚙️ تنظیمات انتشار تغییر بده:",
             reply_markup=markup,
         )
     else:
@@ -821,6 +895,7 @@ def get_available_schedule_slots(user_id, account_id, now=None, limit=6):
     """Return upcoming weekly slots on dates with no pending post for this account."""
     now = (now or tehran_now()).replace(tzinfo=None)
     posts = get_user_posts(user_id)
+    settings = get_schedule_settings(user_id)
     data = user_data.get(user_id, {})
     account_name = data.get("account_name")
     reserved_dates = set()
@@ -842,11 +917,11 @@ def get_available_schedule_slots(user_id, account_id, now=None, limit=6):
     slots = []
     for day_offset in range(84):
         candidate_date = now.date() + timedelta(days=day_offset)
-        if candidate_date.weekday() not in PUBLISH_DAYS:
+        if candidate_date.weekday() not in settings["weekdays"]:
             continue
         if candidate_date in reserved_dates:
             continue
-        for hour in PUBLISH_HOURS:
+        for hour in settings["hours"]:
             candidate_time = datetime.combine(candidate_date, time(hour=hour))
             if candidate_time <= now:
                 continue
