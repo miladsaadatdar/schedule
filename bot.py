@@ -21,6 +21,7 @@ from database import (
 from zernio import (
     ZernioScheduleOutcomeUnknown,
     get_zernio_accounts,
+    find_scheduled_post,
     schedule_post_on_zernio,
     update_scheduled_post,
     upload_media,
@@ -1788,7 +1789,7 @@ def cmd_list(message):
             f"📝 {post.get('caption', '')[:300]}{error}"
         )
         markup = types.InlineKeyboardMarkup()
-        if post.get("status") == "pending" and post.get("zernio_post_id"):
+        if post.get("status") == "pending":
             markup.add(
                 types.InlineKeyboardButton(
                     "✏️ تغییر کپشن", callback_data=f"postcaption_{post['id']}"
@@ -1800,18 +1801,58 @@ def cmd_list(message):
             markup.add(types.InlineKeyboardButton(
                 "🖼 تغییر کاور", callback_data=f"postcover_{post['id']}"
             ))
-        elif post.get("status") == "pending":
-            text += "\n\nویرایش این پست از ربات ممکن نیست؛ شناسهٔ پست زرنیو در رکورد قدیمی ذخیره نشده."
         bot.send_message(message.chat.id, text, reply_markup=markup)
+
+
+def _resolve_zernio_post(user_id, post):
+    if post.get("zernio_post_id"):
+        return post
+    if not post.get("account_id") or not post.get("schedule_iso"):
+        return None
+
+    from zernio import ZERNIO_API_KEYS
+
+    saved_index = post.get("account_key_index")
+    if saved_index is None:
+        key_indexes = range(len(ZERNIO_API_KEYS))
+    else:
+        try:
+            key_indexes = [int(saved_index)]
+        except (TypeError, ValueError):
+            return None
+
+    for key_index in key_indexes:
+        if key_index < 0 or key_index >= len(ZERNIO_API_KEYS):
+            continue
+        match = find_scheduled_post(
+            post["account_id"],
+            post.get("caption", ""),
+            post["schedule_iso"],
+            ZERNIO_API_KEYS[key_index],
+        )
+        if match:
+            remote_id, post_type = match
+            update_post_fields(
+                user_id,
+                post["id"],
+                zernio_post_id=remote_id,
+                post_type=post_type,
+                account_key_index=key_index,
+            )
+            post.update({
+                "zernio_post_id": remote_id,
+                "post_type": post_type,
+                "account_key_index": key_index,
+            })
+            return post
+    return None
 
 
 def _find_editable_post(user_id, post_id):
     post = get_user_post(user_id, post_id)
-    if not post:
+    if not post or post.get("status") != "pending":
         return None
-    if post.get("status") != "pending" or not post.get("zernio_post_id"):
-        return None
-    return post
+    return _resolve_zernio_post(user_id, post)
 
 
 def _ask_post_edit(call, edit_type, prompt):

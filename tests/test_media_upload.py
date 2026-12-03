@@ -309,6 +309,37 @@ class MediaUploadTests(unittest.TestCase):
             },
         )
 
+    @patch("zernio.requests.get")
+    def test_find_scheduled_post_matches_legacy_entry_exactly(self, get):
+        get.return_value = SimpleNamespace(
+            status_code=200,
+            ok=True,
+            json=lambda: {
+                "posts": [{
+                    "_id": "remote-trial",
+                    "content": "کپشن",
+                    "scheduledFor": "2026-10-14T15:30:00Z",
+                    "platforms": [{
+                        "accountId": "account-id",
+                        "platformSpecificData": {
+                            "contentType": "reel",
+                            "trialParams": {"graduationStrategy": "MANUAL"},
+                        },
+                    }],
+                }],
+            },
+        )
+
+        match = zernio.find_scheduled_post(
+            "account-id", "کپشن", "2026-10-14T19:00:00", "zernio-secret"
+        )
+
+        self.assertEqual(match, ("remote-trial", "trial"))
+        self.assertEqual(
+            get.call_args.kwargs["params"]["status"],
+            "scheduled",
+        )
+
     @patch("zernio.requests.post")
     @patch("zernio.subprocess.run")
     def test_oversized_video_uses_pyrogram_and_cleans_temporary_file(self, run, post):

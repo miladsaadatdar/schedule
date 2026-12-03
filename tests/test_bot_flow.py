@@ -90,9 +90,11 @@ def load_bot_module():
 
     zernio_module.ZernioScheduleOutcomeUnknown = ZernioScheduleOutcomeUnknown
     zernio_module.schedule_post_on_zernio = lambda *args, **kwargs: (True, {})
+    zernio_module.find_scheduled_post = lambda *args, **kwargs: None
     zernio_module.update_scheduled_post = lambda *args, **kwargs: (True, "HTTP 200")
     zernio_module.upload_media = lambda *args, **kwargs: ("url", None)
     zernio_module.get_zernio_accounts = lambda: []
+    zernio_module.ZERNIO_API_KEYS = []
     stubs = {
         "telebot": telebot_module,
         "pyrogram": pyrogram_module,
@@ -772,6 +774,38 @@ class BotFlowTests(unittest.TestCase):
         ) as start_update:
             bot.step_post_cover(cover_message)
         self.assertEqual(start_update.call_args.kwargs["cover_file"], "cover-file")
+
+    def test_legacy_post_resolves_its_remote_id_before_editing(self):
+        user_id = 123
+        post = {
+            "id": 8,
+            "status": "pending",
+            "account_id": "page-1",
+            "caption": "کپشن",
+            "schedule_iso": "2026-12-10T19:00:00",
+        }
+
+        with patch.object(bot, "get_user_post", return_value=post.copy()), patch.object(
+            bot, "find_scheduled_post", return_value=("remote-8", "trial")
+        ) as find_remote, patch.object(
+            bot, "update_post_fields"
+        ) as update_fields, patch(
+            "zernio.ZERNIO_API_KEYS", ["api-key"]
+        ):
+            resolved = bot._find_editable_post(user_id, 8)
+
+        self.assertEqual(resolved["zernio_post_id"], "remote-8")
+        self.assertEqual(resolved["post_type"], "trial")
+        find_remote.assert_called_once_with(
+            "page-1", "کپشن", "2026-12-10T19:00:00", "api-key"
+        )
+        update_fields.assert_called_once_with(
+            user_id,
+            8,
+            zernio_post_id="remote-8",
+            post_type="trial",
+            account_key_index=0,
+        )
 
     def test_publish_now_remains_available_when_all_schedule_slots_are_taken(self):
         user_id = 123
