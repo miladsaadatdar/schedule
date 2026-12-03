@@ -60,7 +60,27 @@ class CaptionWriterTests(unittest.TestCase):
         prompt = request["json"]["messages"][1]["content"]
         self.assertIn("لحن صمیمی", prompt)
         self.assertIn("معرفی محصول", prompt)
+        self.assertIn("کپشن کوتاه، مفید و طبیعی", request["json"]["messages"][0]["content"])
+        self.assertIn("۱ تا ۳ جمله", request["json"]["messages"][0]["content"])
         self.assertEqual(request["json"]["model"], caption_writer.OPENAI_MODEL)
+
+    @patch.object(caption_writer, "OPENAI_API_KEY", "test-api-key")
+    @patch.object(caption_writer.requests, "post")
+    def test_regeneration_prompt_avoids_previous_caption(self, post):
+        post.return_value.ok = True
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {
+            "choices": [{"message": {"content": "گزینه‌ای تازه و متفاوت"}}]
+        }
+
+        result = caption_writer.generate_caption(
+            "معرفی محصول", "لحن صمیمی", previous_captions=["این کپشن قبلی است"]
+        )
+
+        self.assertEqual(result, "گزینه‌ای تازه و متفاوت")
+        prompt = post.call_args.kwargs["json"]["messages"][1]["content"]
+        self.assertIn("این کپشن قبلی است", prompt)
+        self.assertIn("جمله‌بندی قبلی را تکرار نکن", prompt)
 
     @patch.object(caption_writer, "OPENAI_API_KEY", None)
     def test_generation_requires_api_key(self):

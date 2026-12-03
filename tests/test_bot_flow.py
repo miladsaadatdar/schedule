@@ -314,6 +314,41 @@ class BotFlowTests(unittest.TestCase):
         generate.assert_not_called()
         self.assertIs(bot.bot.next_steps[-1][1], bot.step_caption_topic)
 
+    def test_regenerate_reuses_topic_and_asks_for_a_distinct_caption(self):
+        user_id = 123
+        bot.user_data[user_id] = {
+            "files": [{"file_id": "video"}],
+            "account_id": "page-1",
+            "account_key_index": 0,
+            "caption_topic": "معرفی محصول جدید",
+            "caption": "نسخهٔ قبلی",
+        }
+        call = python_types.SimpleNamespace(
+            id="callback",
+            data="caption_regenerate",
+            message=python_types.SimpleNamespace(
+                chat=python_types.SimpleNamespace(id=user_id), message_id=55
+            ),
+        )
+
+        with patch.object(
+            bot, "get_caption_template", return_value="لحن صمیمی"
+        ), patch.object(
+            bot, "generate_caption", return_value="یک نسخهٔ تازه"
+        ) as generate:
+            bot.cb_caption_result(call)
+
+        generate.assert_called_once_with(
+            "معرفی محصول جدید", "لحن صمیمی",
+            previous_captions=["نسخهٔ قبلی"],
+        )
+        self.assertEqual(bot.user_data[user_id]["caption"], "یک نسخهٔ تازه")
+        self.assertEqual(
+            bot.user_data[user_id]["previous_captions"], ["نسخهٔ قبلی"]
+        )
+        self.assertIn("یک نسخهٔ تازه", bot.bot.sent_messages[-1][1])
+        self.assertFalse(bot.bot.next_steps)
+
 
 if __name__ == "__main__":
     unittest.main()
