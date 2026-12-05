@@ -338,6 +338,8 @@ def collect_media(message):
                 'mime_type': mime_type,
                 'file_name': file_name,
                 'message_id': message.message_id,
+                'caption': (getattr(message, "caption", None) or "").strip()
+                if media_type == "video" else "",
             })
             _cancel_media_feedback_locked(user_id)
             token = object()
@@ -978,6 +980,11 @@ def cb_caption_mode(call):
 
 
 def _ask_caption_topic(user_id):
+    data = user_data.get(user_id, {})
+    topic = _get_video_caption_topic(data.get("files", []))
+    if topic:
+        _generate_caption_from_topic(user_id, topic)
+        return
     message = bot.send_message(
         user_id,
         "موضوع ویدیو یا پست را در چند خط توضیح بده تا بر اساس الگوی همین پیج کپشن پیشنهاد کنم:",
@@ -997,6 +1004,27 @@ def step_caption_topic(message):
     if not topic:
         _ask_caption_topic(user_id)
         return
+    data = user_data.get(user_id)
+    if not data or not data.get("account_id"):
+        bot.send_message(user_id, "فرایند زمان‌بندی منقضی شده است؛ دوباره شروع کن.")
+        return
+    _generate_caption_from_topic(user_id, topic)
+
+
+def _get_video_caption_topic(files):
+    topics = []
+    seen = set()
+    for item in sorted(files, key=lambda media: media.get("message_id", 0)):
+        if item.get("type") != "video":
+            continue
+        topic = (item.get("caption") or "").strip()
+        if topic and topic not in seen:
+            topics.append(topic)
+            seen.add(topic)
+    return "\n".join(topics)
+
+
+def _generate_caption_from_topic(user_id, topic):
     data = user_data.get(user_id)
     if not data or not data.get("account_id"):
         bot.send_message(user_id, "فرایند زمان‌بندی منقضی شده است؛ دوباره شروع کن.")
@@ -1061,7 +1089,13 @@ def cb_caption_result(call):
         message = bot.send_message(user_id, "کپشن دلخواهت را بفرست:")
         bot.register_next_step_handler(message, step_caption)
     else:
-        _ask_caption_topic(user_id)
+        topic = data.get("caption_topic") or _get_video_caption_topic(
+            data.get("files", [])
+        )
+        if topic:
+            _generate_caption_from_topic(user_id, topic)
+        else:
+            _ask_caption_topic(user_id)
     bot.answer_callback_query(call.id)
 
 

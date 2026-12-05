@@ -121,13 +121,16 @@ class BotFlowTests(unittest.TestCase):
         bot.bot.answered_callbacks.clear()
         bot.bot.edited_markups.clear()
 
-    def message(self, user_id, text=None, photo=None, video=None, document=None):
+    def message(
+        self, user_id, text=None, photo=None, video=None, document=None, caption=None
+    ):
         return python_types.SimpleNamespace(
             chat=python_types.SimpleNamespace(id=user_id),
             text=text,
             photo=photo,
             video=video,
             document=document,
+            caption=caption,
             message_id=1,
         )
 
@@ -235,8 +238,61 @@ class BotFlowTests(unittest.TestCase):
             "mime_type": "video/mp4",
             "file_name": "clip.mp4",
             "message_id": 1,
+            "caption": "",
         })
         bot._cancel_media_feedback_locked(user_id)
+
+    def test_video_message_caption_is_saved_as_generation_topic(self):
+        user_id = 123
+        bot.user_data[user_id] = {"files": []}
+        video = python_types.SimpleNamespace(
+            file_id="video-id",
+            mime_type="video/mp4",
+            file_name="clip.mp4",
+        )
+
+        bot.collect_media(
+            self.message(
+                user_id, video=video, caption="معرفی کوتاه محصول جدید"
+            )
+        )
+
+        self.assertEqual(
+            bot.user_data[user_id]["files"][0]["caption"],
+            "معرفی کوتاه محصول جدید",
+        )
+        bot._cancel_media_feedback_locked(user_id)
+
+    def test_attached_video_caption_is_used_for_auto_caption_generation(self):
+        user_id = 123
+        bot.user_data[user_id] = {
+            "account_id": "page-1",
+            "account_key_index": 0,
+            "files": [{
+                "type": "video",
+                "caption": "آموزش مراقبت از پوست",
+                "message_id": 1,
+            }],
+        }
+        call = python_types.SimpleNamespace(
+            id="callback",
+            data="caption_auto",
+            message=python_types.SimpleNamespace(
+                chat=python_types.SimpleNamespace(id=user_id), message_id=55
+            ),
+        )
+
+        with patch.object(
+            bot, "get_caption_template", return_value="نمونه کپشن"
+        ), patch.object(
+            bot, "generate_caption", return_value="کپشن پیشنهادی"
+        ) as generate:
+            bot.cb_caption_mode(call)
+
+        generate.assert_called_once_with("آموزش مراقبت از پوست", "نمونه کپشن")
+        self.assertEqual(bot.user_data[user_id]["caption_topic"], "آموزش مراقبت از پوست")
+        self.assertIn("کپشن پیشنهادی", bot.bot.sent_messages[-1][1])
+        self.assertFalse(bot.bot.next_steps)
 
     def test_unsupported_document_is_rejected(self):
         user_id = 123
