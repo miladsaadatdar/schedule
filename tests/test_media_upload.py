@@ -340,6 +340,31 @@ class MediaUploadTests(unittest.TestCase):
             "scheduled",
         )
 
+    @patch("zernio.requests.get")
+    def test_story_status_lookup_returns_failure_reason(self, get):
+        get.return_value = SimpleNamespace(
+            status_code=200,
+            ok=True,
+            json=lambda: {
+                "post": {
+                    "status": "failed",
+                    "platforms": [{
+                        "status": "failed",
+                        "errorMessage": "Instagram rejected the story",
+                    }],
+                },
+            },
+        )
+
+        status, error = zernio.get_scheduled_post_status("post-1", "api-key")
+
+        self.assertEqual(status, "failed")
+        self.assertEqual(error, "Instagram rejected the story")
+        self.assertEqual(
+            get.call_args.args[0],
+            "https://api.zernio.com/v1/posts/post-1",
+        )
+
     @patch("zernio.requests.post")
     @patch("zernio.subprocess.run")
     def test_oversized_video_uses_pyrogram_and_cleans_temporary_file(self, run, post):

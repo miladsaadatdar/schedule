@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import database
@@ -51,6 +52,39 @@ class DatabasePostTests(unittest.TestCase):
 
         self.assertEqual(database.get_user_post(1, owner_post["id"])["caption"], "کپشن")
         self.assertEqual(database.get_user_post(2, other_post["id"])["caption"], "جدید")
+
+    def test_in_progress_story_batches_are_discoverable_for_restart(self):
+        story = database.save_post(
+            1,
+            "پیج",
+            "",
+            "فردا",
+            status="uploading",
+            post_type="story",
+            media_files=[{"file_id": "story-file", "message_id": 1}],
+        )
+        database.save_post(
+            1, "پیج", "", "فردا", status="uploading", post_type="feed"
+        )
+
+        self.assertEqual(
+            database.get_uploading_story_posts(),
+            [(1, story)],
+        )
+
+    @patch("database.requests.post")
+    def test_telegram_file_ids_are_not_sent_to_supabase(self, post_request):
+        self.supabase_patch.stop()
+        post_request.return_value = SimpleNamespace(status_code=201)
+        database.try_save_to_supabase({
+            "id": 1,
+            "media_files": [{"file_id": "telegram-file-secret"}],
+            "caption": "story batch",
+        })
+
+        payload = post_request.call_args.kwargs["json"]
+        self.assertNotIn("media_files", payload)
+        self.assertEqual(payload["caption"], "story batch")
 
 
 if __name__ == "__main__":

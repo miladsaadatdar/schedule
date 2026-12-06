@@ -79,6 +79,7 @@ def load_bot_module():
     database_module.save_post = lambda *args, **kwargs: None
     database_module.get_user_posts = lambda *args, **kwargs: []
     database_module.get_user_post = lambda *args, **kwargs: {"status": "uploading"}
+    database_module.get_uploading_story_posts = lambda: []
     database_module.cancel_post = lambda *args, **kwargs: True
     database_module.update_post_fields = lambda *args, **kwargs: True
     database_module.update_post_status = lambda *args, **kwargs: True
@@ -90,6 +91,7 @@ def load_bot_module():
 
     zernio_module.ZernioScheduleOutcomeUnknown = ZernioScheduleOutcomeUnknown
     zernio_module.schedule_post_on_zernio = lambda *args, **kwargs: (True, {})
+    zernio_module.get_scheduled_post_status = lambda *args, **kwargs: ("published", None)
     zernio_module.find_scheduled_post = lambda *args, **kwargs: None
     zernio_module.update_scheduled_post = lambda *args, **kwargs: (True, "HTTP 200")
     zernio_module.upload_media = lambda *args, **kwargs: ("url", None)
@@ -755,8 +757,173 @@ class BotFlowTests(unittest.TestCase):
             content_model=None,
             account_key_index=0,
             status="uploading",
+            post_type="feed",
+            media_files=[],
         )
         self.assertIn("در پس‌زمینه", bot.bot.sent_messages[-1][1])
+
+    def test_story_batch_uploads_and_publishes_strictly_in_message_order(self):
+        user_id = 123
+        post = {
+            "id": 31,
+            "idempotency_key": "batch-key",
+            "post_type": "story",
+            "account": "پیج فروشگاه",
+            "account_id": "page-1",
+            "zernio_api_key": "test-key",
+            "schedule_iso": "2026-12-10T19:00:00",
+            "media_files": [
+                {"file_id": "second-sent", "type": "image", "message_id": 20},
+                {"file_id": "first-sent", "type": "video", "message_id": 10},
+            ],
+        }
+        scheduled_requests = []
+        operation_order = []
+
+        def schedule(caption, items, schedule_at, account_id, **kwargs):
+            operation_order.append(f"schedule:{len(scheduled_requests) + 1}")
+            scheduled_requests.append((items[0]["url"], schedule_at, kwargs))
+            return True, {"post_id": f"remote-{len(scheduled_requests)}"}
+
+        def check_status(remote_id, _api_key):
+            operation_order.append(f"published:{remote_id}")
+            return "published", None
+
+        with patch.object(
+            bot, "get_user_post", return_value={"status": "uploading"}
+        ), patch.object(
+            bot,
+            "upload_media",
+            side_effect=[
+                ("uploaded-first", None),
+                ("uploaded-second", None),
+            ],
+        ) as upload, patch.object(
+            bot, "schedule_post_on_zernio", side_effect=schedule
+        ), patch.object(
+            bot, "get_scheduled_post_status", side_effect=check_status
+        ), patch.object(
+            bot, "update_post_fields"
+        ) as update_fields, patch.object(
+            bot.threading, "Event"
+        ), patch.object(
+            bot, "tehran_now", return_value=datetime(2026, 12, 11, 0)
+        ):
+            bot._process_post_in_background(user_id, post, post)
+
+        self.assertEqual(
+            [call.args[1] for call in upload.call_args_list],
+            ["first-sent", "second-sent"],
+        )
+        self.assertEqual(
+            [entry[0] for entry in scheduled_requests],
+            ["uploaded-first", "uploaded-second"],
+        )
+        self.assertEqual(
+            [entry[1] for entry in scheduled_requests],
+            ["2026-12-10T19:00:00", None],
+        )
+        self.assertEqual(
+            [entry[2]["idempotency_key"] for entry in scheduled_requests],
+            ["batch-key-story-0", "batch-key-story-1"],
+        )
+        self.assertEqual(
+            operation_order,
+            [
+                "schedule:1",
+                "published:remote-1",
+                "schedule:2",
+                "published:remote-2",
+            ],
+        )
+        self.assertTrue(any(
+            call.kwargs.get("status") == "pending"
+            for call in update_fields.call_args_list
+        ))
+
+    def test_story_publication_stops_after_first_unpublished_story(self):
+        user_id = 123
+        post = {
+            "id": 32,
+            "idempotency_key": "batch-key",
+            "post_type": "story",
+            "account": "پیج",
+            "account_id": "page-1",
+            "zernio_api_key": "test-key",
+            "schedule_iso": None,
+            "media_files": [
+                {"file_id": "first", "type": "image", "message_id": 1},
+                {"file_id": "second", "type": "image", "message_id": 2},
+            ],
+        }
+        schedule = Mock(return_value=(True, {"post_id": "remote-first"}))
+
+        with patch.object(
+            bot, "get_user_post", return_value={"status": "uploading"}
+        ), patch.object(
+            bot, "upload_media", side_effect=[
+                ("uploaded-first", None), ("uploaded-second", None)
+            ]
+        ), patch.object(
+            bot, "schedule_post_on_zernio", schedule
+        ), patch.object(
+            bot,
+            "get_scheduled_post_status",
+            return_value=("failed", "پست در اینستاگرام رد شد"),
+        ), patch.object(
+            bot, "update_post_fields"
+        ) as update_fields, patch.object(
+            bot, "_notify_confirm_failure"
+        ):
+            bot._process_post_in_background(user_id, post, post)
+
+        schedule.assert_called_once()
+        self.assertTrue(any(
+            call.kwargs.get("status") == "failed"
+            and "استوری‌های بعدی ثبت نشدند" in call.kwargs.get("error_message", "")
+            for call in update_fields.call_args_list
+        ))
+
+    def test_confirm_returns_immediately_for_story_upload(self):
+        user_id = 123
+        files = [
+            {"file_id": "later-image", "type": "image", "message_id": 20},
+            {"file_id": "first-video", "type": "video", "message_id": 10},
+        ]
+        bot.user_data[user_id] = {
+            "files": files,
+            "account_id": "page-1",
+            "account_name": "پیج فروشگاه",
+            "caption": "",
+            "schedule_display": "همین الان",
+            "schedule_iso": None,
+            "schedule_publish_now": False,
+            "schedule_fixed_slot": False,
+            "post_type": "story",
+        }
+        call = python_types.SimpleNamespace(
+            message=python_types.SimpleNamespace(
+                chat=python_types.SimpleNamespace(id=user_id), message_id=55
+            )
+        )
+
+        with patch.object(bot, "get_user_posts", return_value=[]), patch.object(
+            bot, "get_content_models", return_value=[]
+        ), patch.object(
+            bot, "save_post", return_value={"id": 40}
+        ) as save_post, patch.object(
+            bot, "upload_media"
+        ) as upload, patch.object(
+            bot.threading, "Thread"
+        ) as thread:
+            bot.cb_confirm(call)
+
+        upload.assert_not_called()
+        thread.return_value.start.assert_called_once()
+        self.assertEqual(
+            [item["file_id"] for item in save_post.call_args.kwargs["media_files"]],
+            ["first-video", "later-image"],
+        )
 
     def test_post_list_shows_each_account_and_upload_error(self):
         message = self.message(123, text="/list_posts")
@@ -940,6 +1107,8 @@ class BotFlowTests(unittest.TestCase):
             content_model=None,
             account_key_index=0,
             status="uploading",
+            post_type="feed",
+            media_files=[],
         )
 
     def test_schedule_connection_reset_keeps_post_pending_and_warns_about_duplicate(self):
@@ -1092,6 +1261,8 @@ class BotFlowTests(unittest.TestCase):
             content_model="پست اسلایدی",
             account_key_index=0,
             status="uploading",
+            post_type="feed",
+            media_files=[],
         )
         update_fields.assert_any_call(
             user_id, 7, status="failed", error_message=ANY

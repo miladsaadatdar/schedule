@@ -716,3 +716,29 @@ def find_scheduled_post(account_id, caption, schedule_time_iso, api_key):
     except (requests.RequestException, ValueError, TypeError) as error:
         print(f"[schedule-lookup] failed: {type(error).__name__}")
         return None
+
+
+def get_scheduled_post_status(post_id, api_key):
+    """Fetch a Zernio post's aggregate status and any platform error."""
+    try:
+        response = requests.get(
+            f"https://api.zernio.com/v1/posts/{post_id}",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=20,
+        )
+        print(f"[schedule-status] HTTP {response.status_code}")
+        if not response.ok:
+            return None, f"HTTP {response.status_code}"
+        body = response.json()
+        post = body.get("post") if isinstance(body, dict) else None
+        if not isinstance(post, dict):
+            return None, "پاسخ وضعیت پست نامعتبر است."
+        errors = [
+            item.get("errorMessage")
+            for item in post.get("platforms", [])
+            if isinstance(item, dict) and item.get("errorMessage")
+        ]
+        return post.get("status"), "; ".join(errors) or None
+    except (requests.RequestException, ValueError, TypeError) as error:
+        print(f"[schedule-status] failed: {type(error).__name__}")
+        return None, f"خطای بررسی وضعیت: {type(error).__name__}"
