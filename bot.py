@@ -14,6 +14,7 @@ from database import (
     cancel_post,
     get_user_post,
     get_user_posts,
+    get_uploading_story_posts,
     save_post,
     update_post_fields,
     update_post_status,
@@ -22,6 +23,7 @@ from zernio import (
     ZernioScheduleOutcomeUnknown,
     get_zernio_accounts,
     find_scheduled_post,
+    get_scheduled_post_status,
     schedule_post_on_zernio,
     update_scheduled_post,
     upload_media,
@@ -1571,6 +1573,8 @@ def cb_confirm(call):
                 content_model=snapshot.get("content_model"),
                 account_key_index=snapshot.get("account_key_index", 0),
                 status="uploading",
+                post_type=post_type,
+                media_files=files if post_type == "story" else [],
             )
         if not post:
             bot.send_message(
@@ -1612,6 +1616,11 @@ def _process_post_in_background(user_id, post, data):
     phase = "آپلود فایل"
     schedule_request_started = False
     try:
+        post_type = data.get("post_type", post.get("post_type", "feed"))
+        if post_type == "story":
+            _process_story_batch(user_id, post, data)
+            return
+
         files = data["files"]
         media_items = []
         for index, item in enumerate(files, start=1):
@@ -1642,48 +1651,10 @@ def _process_post_in_background(user_id, post, data):
             if not cover_url:
                 raise RuntimeError(f"{phase}: {error}")
 
-        post_type = data.get("post_type", "feed")
         account_id = data.get("account_id", "")
         schedule_iso = data.get("schedule_iso") or ""
         if not _post_is_uploading(user_id, post_id):
             return
-        if post_type == "story":
-            remote_ids = []
-            failures = []
-            for index, item in enumerate(media_items, start=1):
-                phase = f"ثبت استوری {index} در زرنیو"
-                schedule_request_started = True
-                success, response = schedule_post_on_zernio(
-                    "", [item], schedule_iso, account_id,
-                    post_type="story", api_key=data.get("zernio_api_key"),
-                    return_details=True,
-                )
-                if success:
-                    remote_ids.append(
-                        response.get("post_id") if isinstance(response, dict) else None
-                    )
-                else:
-                    failures.append(f"استوری {index}: {response}")
-            if not remote_ids:
-                raise RuntimeError("; ".join(failures) or "ثبت استوری ناموفق شد.")
-            error_message = "; ".join(failures) if failures else None
-            update_post_fields(
-                user_id, post_id,
-                status="pending",
-                error_message=error_message,
-                zernio_post_id=remote_ids[0],
-                zernio_post_ids=remote_ids,
-                media_items=media_items,
-                post_type=post_type,
-                cover_url=cover_url,
-            )
-            bot.send_message(
-                user_id,
-                f"✅ {len(remote_ids)} استوری برای {data.get('account_name', '?')} ثبت شد."
-                + (f"\n⚠️ {error_message}" if error_message else ""),
-            )
-            return
-
         phase = f"ثبت {('ترایال' if post_type == 'trial' else 'پست')} در زرنیو"
         schedule_request_started = True
         success, response = schedule_post_on_zernio(
@@ -1730,7 +1701,10 @@ def _process_post_in_background(user_id, post, data):
             "برای جلوگیری از تکرار، وضعیت را در زرنیو بررسی کن."
         )
         update_post_fields(
-            user_id, post_id, status="pending", error_message=message,
+            user_id,
+            post_id,
+            status="uploading" if post_type == "story" else "pending",
+            error_message=message,
         )
         _notify_confirm_failure(user_id, f"⚠️ پست {post_id}: {message}")
     except Exception as error:
@@ -1744,7 +1718,11 @@ def _process_post_in_background(user_id, post, data):
             )
         else:
             message = f"خطا هنگام {phase}: {type(error).__name__}"
-        status = "pending" if schedule_request_started else "failed"
+        status = (
+            "uploading" if post_type == "story"
+            else "pending" if schedule_request_started
+            else "failed"
+        )
         update_post_fields(
             user_id, post_id, status=status, error_message=message,
         )
@@ -1752,6 +1730,248 @@ def _process_post_in_background(user_id, post, data):
             user_id,
             f"❌ پست {post_id} کامل نشد.\n{message}\nجزئیات را در «لیست پست‌ها» ببین.",
         )
+
+
+def _process_story_batch(user_id, post, data):
+    post_id = post["id"]
+    api_key = _get_story_api_key(post, data)
+    if not api_key:
+        raise RuntimeError("کلید زرنیو برای این پیج پیدا نشد.")
+
+    media_items = post.get("story_media_items") or []
+    if not media_items:
+        files = sorted(
+            data.get("files") or post.get("media_files") or [],
+            key=lambda item: item.get("message_id", 0),
+        )
+        media_items = []
+        for index, item in enumerate(files, start=1):
+            if not _post_is_uploading(user_id, post_id):
+                return
+            phase = f"آپلود استوری {index} از {len(files)}"
+            url, error = upload_media(
+                bot,
+                item["file_id"],
+                item["type"],
+                mime_type=item.get("mime_type"),
+                file_name=item.get("file_name"),
+                api_key=api_key,
+            )
+            if not url:
+                raise RuntimeError(f"{phase}: {error}")
+            media_items.append({"type": item["type"], "url": url})
+
+        progress = [
+            {
+                "index": index,
+                "status": "queued",
+                "idempotency_key": f"{post['idempotency_key']}-story-{index}",
+            }
+            for index in range(len(media_items))
+        ]
+        if not progress:
+            raise RuntimeError("هیچ استوری برای ثبت وجود ندارد.")
+        _save_story_fields(
+            user_id,
+            post_id,
+            story_media_items=media_items,
+            story_progress=progress,
+            error_message=None,
+        )
+    else:
+        progress = post.get("story_progress") or []
+        if len(progress) != len(media_items):
+            raise RuntimeError("اطلاعات ترتیب استوری‌ها ناقص است؛ برای جلوگیری از جابه‌جایی ادامه ندادم.")
+
+    remote_ids = [
+        item.get("remote_id")
+        for item in progress
+        if item.get("status") == "published" and item.get("remote_id")
+    ]
+    for index, (media_item, state) in enumerate(zip(media_items, progress)):
+        if state.get("status") == "published":
+            continue
+        if not _post_is_uploading(user_id, post_id):
+            return
+
+        remote_id = state.get("remote_id")
+        if not remote_id:
+            progress[index] = dict(state, status="submitting", error=None)
+            _save_story_fields(
+                user_id,
+                post_id,
+                story_progress=progress,
+                error_message=f"در حال ثبت استوری {index + 1} از {len(media_items)}.",
+            )
+            first_story_time = post.get("schedule_iso")
+            scheduled_for = first_story_time if index == 0 else None
+            success, response = schedule_post_on_zernio(
+                "",
+                [media_item],
+                scheduled_for,
+                post.get("account_id"),
+                post_type="story",
+                api_key=api_key,
+                return_details=True,
+                idempotency_key=state["idempotency_key"],
+            )
+            if not success:
+                progress[index] = dict(
+                    progress[index], status="failed", error=str(response)
+                )
+                _save_story_fields(
+                    user_id,
+                    post_id,
+                    status="failed",
+                    story_progress=progress,
+                    error_message=f"استوری {index + 1} ثبت نشد: {response}",
+                )
+                _notify_confirm_failure(
+                    user_id,
+                    f"❌ استوری {index + 1} از {len(media_items)} ثبت نشد: {response}",
+                )
+                return
+            remote_id = (
+                response.get("post_id") if isinstance(response, dict) else None
+            )
+            if not remote_id:
+                raise RuntimeError(
+                    f"شناسهٔ زرنیو برای استوری {index + 1} دریافت نشد؛ "
+                    "برای جلوگیری از جابه‌جایی، استوری بعدی ثبت نشد."
+                )
+            progress[index] = dict(
+                progress[index], status="waiting", remote_id=remote_id
+            )
+            _save_story_fields(
+                user_id,
+                post_id,
+                story_progress=progress,
+            )
+
+        wait_until = post.get("schedule_iso") if index == 0 else None
+        error = _wait_for_story_publish(
+            remote_id,
+            api_key,
+            index,
+            len(media_items),
+            user_id=user_id,
+            post_id=post_id,
+            wait_until=wait_until,
+        )
+        if not _post_is_uploading(user_id, post_id):
+            return
+        if error:
+            progress[index] = dict(progress[index], status="failed", error=error)
+            _save_story_fields(
+                user_id,
+                post_id,
+                status="failed",
+                story_progress=progress,
+                error_message=f"استوری {index + 1}: {error} استوری‌های بعدی ثبت نشدند.",
+            )
+            _notify_confirm_failure(
+                user_id,
+                f"❌ استوری {index + 1} منتشر نشد؛ برای حفظ ترتیب استوری‌های بعدی را متوقف کردم.\n{error}",
+            )
+            return
+
+        progress[index] = dict(progress[index], status="published", error=None)
+        remote_ids.append(remote_id)
+        _save_story_fields(user_id, post_id, story_progress=progress)
+
+    if not _post_is_uploading(user_id, post_id):
+        return
+    _save_story_fields(
+        user_id,
+        post_id,
+        status="pending",
+        error_message=None,
+        zernio_post_id=remote_ids[0],
+        zernio_post_ids=remote_ids,
+        media_items=media_items,
+        post_type="story",
+    )
+    bot.send_message(
+        user_id,
+        f"✅ همهٔ {len(media_items)} استوری به‌ترتیب منتشر شدند.\n"
+        f"📱 {post.get('account', '?')}",
+    )
+
+
+def _save_story_fields(user_id, post_id, **fields):
+    if not update_post_fields(user_id, post_id, **fields):
+        raise RuntimeError("ذخیرهٔ وضعیت استوری‌ها ناموفق شد.")
+
+
+def _get_story_api_key(post, data):
+    if data.get("zernio_api_key"):
+        return data["zernio_api_key"]
+    from zernio import ZERNIO_API_KEYS
+
+    try:
+        index = int(post.get("account_key_index", 0))
+    except (TypeError, ValueError):
+        return None
+    return ZERNIO_API_KEYS[index] if 0 <= index < len(ZERNIO_API_KEYS) else None
+
+
+def _wait_for_story_publish(
+    remote_id,
+    api_key,
+    story_index,
+    story_count,
+    user_id,
+    post_id,
+    wait_until=None,
+):
+    while wait_until and _post_is_uploading(user_id, post_id):
+        scheduled_time = datetime.fromisoformat(wait_until).replace(tzinfo=None)
+        seconds_until_publish = (
+            scheduled_time - tehran_now().replace(tzinfo=None)
+        ).total_seconds()
+        if seconds_until_publish <= 0:
+            break
+        threading.Event().wait(min(30, seconds_until_publish))
+
+    consecutive_errors = 0
+    while True:
+        if not _post_is_uploading(user_id, post_id):
+            return None
+        status, error = get_scheduled_post_status(remote_id, api_key)
+        if status == "published":
+            return None
+        if status in ("failed", "partial", "cancelled"):
+            return error or f"وضعیت انتشار در زرنیو «{status}» است."
+        if status in ("scheduled", "publishing", "pending"):
+            consecutive_errors = 0
+        else:
+            consecutive_errors += 1
+            if consecutive_errors >= 5:
+                return error or "وضعیت انتشار از زرنیو دریافت نشد."
+        print(
+            f"[story-order] waiting for story {story_index + 1}/{story_count}; "
+            f"status={status or 'unknown'}"
+        )
+        threading.Event().wait(15)
+
+
+def resume_story_uploads():
+    """Resume durable story sequences after a bot process restart."""
+    for user_id, post in get_uploading_story_posts():
+        data = dict(post)
+        data["files"] = post.get("media_files") or []
+        try:
+            threading.Thread(
+                target=_process_post_in_background,
+                args=(user_id, post, data),
+                daemon=True,
+                name=f"story-resume-{user_id}-{post['id']}",
+            ).start()
+        except RuntimeError as error:
+            print(
+                f"[ERROR] could not resume story post {post.get('id')}: "
+                f"{type(error).__name__}"
+            )
 
 
 def _post_is_uploading(user_id, post_id):
@@ -1814,12 +2034,34 @@ def cmd_list(message):
         "failed": "خطا",
     }
     for post in posts:
+        status_label = status_labels.get(
+            post.get("status"), post.get("status")
+        )
+        if (
+            post.get("status") == "uploading"
+            and post.get("post_type") == "story"
+            and post.get("story_media_items")
+        ):
+            status_label = "در حال انتشار به‌ترتیب"
+        next_story = next(
+            (
+                item for item in post.get("story_progress", [])
+                if item.get("status") != "published"
+            ),
+            None,
+        )
+        progress = ""
+        if next_story and next_story.get("status") == "waiting":
+            progress = (
+                f"\n🔄 استوری {next_story['index'] + 1} ثبت شده؛ "
+                "منتظر انتشار آن هستم تا بعدی را بفرستم."
+            )
         model = f"\n🏷 مدل: {post['content_model']}" if post.get("content_model") else ""
         error = f"\n⚠️ دلیل: {post['error_message']}" if post.get("error_message") else ""
         text = (
             f"📱 پیج: {post.get('account', 'نامشخص')}\n"
-            f"🆔 پست {post['id']} — {status_labels.get(post.get('status'), post.get('status'))}\n"
-            f"⏰ {post.get('schedule_time') or 'زمان مشخص نشده'}{model}\n"
+            f"🆔 پست {post['id']} — {status_label}\n"
+            f"⏰ {post.get('schedule_time') or 'زمان مشخص نشده'}{model}{progress}\n"
             f"📝 {post.get('caption', '')[:300]}{error}"
         )
         markup = types.InlineKeyboardMarkup()
@@ -2140,4 +2382,5 @@ def cb_cancel_post(call):
 
 if __name__ == "__main__":
     print("🤖 ربات شروع شد...")
+    resume_story_uploads()
     bot.infinity_polling()

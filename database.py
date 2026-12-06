@@ -37,7 +37,7 @@ def save_posts_to_file(data):
 
 def save_post(user_id, account, caption, schedule_time, account_id=None,
               schedule_iso=None, content_model=None, account_key_index=0,
-              status="pending"):
+              status="pending", post_type=None, media_files=None):
     """پست رو ذخیره می‌کنه (محلی + Supabase)"""
     try:
         # بارگذاری داده‌های موجود
@@ -57,6 +57,8 @@ def save_post(user_id, account, caption, schedule_time, account_id=None,
                 "account": account,
                 "account_id": account_id,
                 "account_key_index": account_key_index,
+                "post_type": post_type,
+                "media_files": media_files or [],
                 "content_model": content_model,
                 "caption": caption,
                 "schedule_time": schedule_time,
@@ -96,7 +98,11 @@ def try_save_to_supabase(post_data):
 
         response = requests.post(
             f"{SUPABASE_URL}/rest/v1/scheduled_posts",
-            json=post_data,
+            json={
+                key: value
+                for key, value in post_data.items()
+                if key != "media_files"
+            },
             headers=headers,
             timeout=5
         )
@@ -134,6 +140,18 @@ def get_user_post(user_id, post_id):
             if str(post.get("id")) == str(post_id):
                 return post
         return None
+
+
+def get_uploading_story_posts():
+    """Return in-progress story batches that can be resumed after a restart."""
+    with DB_LOCK:
+        posts = load_posts_from_file()
+        return [
+            (int(user_id), post)
+            for user_id, user_posts in posts.items()
+            for post in user_posts
+            if post.get("status") == "uploading" and post.get("post_type") == "story"
+        ]
 
 
 def update_post_fields(user_id, post_id, **fields):
