@@ -1357,7 +1357,10 @@ def cb_publish_now(call):
         scheduled_date = scheduled_now.date()
         if not is_schedule_date_available(user_id, data["account_id"], scheduled_date):
             bot.answer_callback_query(
-                call.id, "برای این پیج امروز یک محتوا زمان‌بندی شده است.", show_alert=True
+                call.id,
+                "امروز برای این پیج پست ثبت شده؛ از /list_posts زمانش را تغییر بده "
+                "یا پست ناموفق را اصلاح و دوباره زمان‌بندی کن.",
+                show_alert=True,
             )
             return
         data["schedule_display"] = "همین الان"
@@ -1559,8 +1562,8 @@ def cb_confirm(call):
             ):
                 bot.send_message(
                     user_id,
-                    "⚠️ برای این پیج امروز یک محتوا ثبت شده؛ "
-                    "برای جلوگیری از دو پست در یک روز، زمان دیگری انتخاب کن.",
+                    "⚠️ امروز برای این پیج پست ثبت شده است. از /list_posts زمان پست "
+                    "قبلی را تغییر بده یا پست ناموفق را اصلاح و دوباره زمان‌بندی کن.",
                 )
                 show_publish_picker(user_id)
                 return
@@ -1574,7 +1577,7 @@ def cb_confirm(call):
                 account_key_index=snapshot.get("account_key_index", 0),
                 status="uploading",
                 post_type=post_type,
-                media_files=files if post_type == "story" else [],
+                media_files=files,
             )
         if not post:
             bot.send_message(
@@ -2077,7 +2080,57 @@ def cmd_list(message):
             markup.add(types.InlineKeyboardButton(
                 "🖼 تغییر کاور", callback_data=f"postcover_{post['id']}"
             ))
+        elif post.get("status") == "failed":
+            markup.add(types.InlineKeyboardButton(
+                "🔁 اصلاح و زمان‌بندی دوباره",
+                callback_data=f"retryfailed_{post['id']}",
+            ))
         bot.send_message(message.chat.id, text, reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("retryfailed_"))
+def cb_retry_failed_post(call):
+    user_id = call.message.chat.id
+    try:
+        post_id = int(call.data.rsplit("_", 1)[1])
+    except (ValueError, IndexError):
+        bot.answer_callback_query(call.id, "پست معتبر نیست.", show_alert=True)
+        return
+
+    post = get_user_post(user_id, post_id)
+    if not post or post.get("status") != "failed":
+        bot.answer_callback_query(
+            call.id, "این پست دیگر در وضعیت خطا نیست.", show_alert=True
+        )
+        return
+
+    files = sorted(
+        (dict(item) for item in post.get("media_files", [])),
+        key=lambda item: item.get("message_id", 0),
+    )
+    clear_user_flow(user_id)
+    user_data[user_id] = {
+        "files": files,
+        "post_type": post.get("post_type") or "feed",
+        "caption": post.get("caption", ""),
+        "content_model": post.get("content_model"),
+        "collection_complete": bool(files),
+        "content_type_prompted": bool(files),
+    }
+    bot.answer_callback_query(call.id)
+
+    if files:
+        bot.send_message(
+            user_id,
+            "محتوای ناموفق بازیابی شد. می‌توانی رسانه، کپشن و زمان را بررسی یا اصلاح کنی:",
+        )
+        continue_after_type(user_id)
+    else:
+        bot.send_message(
+            user_id,
+            "رسانهٔ پست قدیمی ذخیره نشده است. فایل‌ها را دوباره بفرست و /done بزن؛ "
+            "سپس پیج، کپشن و زمان‌بندی را انتخاب کن.",
+        )
 
 
 def _resolve_zernio_post(user_id, post):

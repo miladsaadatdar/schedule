@@ -758,7 +758,7 @@ class BotFlowTests(unittest.TestCase):
             account_key_index=0,
             status="uploading",
             post_type="feed",
-            media_files=[],
+            media_files=[{"file_id": "video", "type": "video", "message_id": 1}],
         )
         self.assertIn("در پس‌زمینه", bot.bot.sent_messages[-1][1])
 
@@ -960,6 +960,63 @@ class BotFlowTests(unittest.TestCase):
         ))
         self.assertIn("پیج دوم", bot.bot.sent_messages[1][1])
         self.assertIn("اتصال به فضای ذخیره‌سازی", bot.bot.sent_messages[1][1])
+        self.assertTrue(any(
+            "اصلاح و زمان‌بندی دوباره" in button.text
+            and button.callback_data == "retryfailed_2"
+            for row in bot.bot.sent_messages[1][2]["reply_markup"].keyboard
+            for button in row
+        ))
+
+    def test_retry_failed_post_restores_saved_media_and_starts_recovery_flow(self):
+        user_id = 123
+        post = {
+            "id": 2,
+            "status": "failed",
+            "post_type": "feed",
+            "caption": "کپشن قبلی",
+            "content_model": "ریلز",
+            "media_files": [{"file_id": "video", "type": "video", "message_id": 4}],
+        }
+        call = python_types.SimpleNamespace(
+            id="callback-1",
+            data="retryfailed_2",
+            message=python_types.SimpleNamespace(
+                chat=python_types.SimpleNamespace(id=user_id),
+            ),
+        )
+
+        with patch.object(bot, "get_user_post", return_value=post), patch.object(
+            bot, "continue_after_type"
+        ) as continue_flow:
+            bot.cb_retry_failed_post(call)
+
+        self.assertEqual(bot.user_data[user_id]["caption"], "کپشن قبلی")
+        self.assertEqual(
+            bot.user_data[user_id]["files"],
+            [{"file_id": "video", "type": "video", "message_id": 4}],
+        )
+        continue_flow.assert_called_once_with(user_id)
+
+    def test_retry_failed_post_without_saved_media_asks_for_reupload(self):
+        user_id = 123
+        call = python_types.SimpleNamespace(
+            id="callback-1",
+            data="retryfailed_2",
+            message=python_types.SimpleNamespace(
+                chat=python_types.SimpleNamespace(id=user_id),
+            ),
+        )
+
+        with patch.object(
+            bot,
+            "get_user_post",
+            return_value={"id": 2, "status": "failed", "post_type": "feed"},
+        ), patch.object(bot, "continue_after_type") as continue_flow:
+            bot.cb_retry_failed_post(call)
+
+        self.assertIn("/done", bot.bot.sent_messages[-1][1])
+        self.assertEqual(bot.user_data[user_id]["files"], [])
+        continue_flow.assert_not_called()
 
     def test_post_edit_steps_queue_caption_time_and_cover_updates(self):
         user_id = 123
@@ -1108,7 +1165,11 @@ class BotFlowTests(unittest.TestCase):
             account_key_index=0,
             status="uploading",
             post_type="feed",
-            media_files=[],
+            media_files=[{
+                "file_id": "video",
+                "type": "video",
+                "message_id": 1,
+            }],
         )
 
     def test_schedule_connection_reset_keeps_post_pending_and_warns_about_duplicate(self):
@@ -1262,7 +1323,11 @@ class BotFlowTests(unittest.TestCase):
             account_key_index=0,
             status="uploading",
             post_type="feed",
-            media_files=[],
+            media_files=[{
+                "file_id": "video",
+                "type": "video",
+                "message_id": 1,
+            }],
         )
         update_fields.assert_any_call(
             user_id, 7, status="failed", error_message=ANY
