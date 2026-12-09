@@ -255,6 +255,9 @@ class MediaUploadTests(unittest.TestCase):
         self.assertEqual(response, "HTTP 200")
         self.assertNotIn(media_url, output.getvalue())
         self.assertNotIn("zernio-secret", output.getvalue())
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["scheduledFor"], "2026-10-14T12:00:00+03:30")
+        self.assertEqual(payload["timezone"], "Asia/Tehran")
 
     @patch("zernio.requests.post")
     def test_schedule_can_return_remote_id_and_uses_retry_key(self, post):
@@ -299,7 +302,11 @@ class MediaUploadTests(unittest.TestCase):
             "https://api.zernio.com/v1/posts/remote-id",
         )
         self.assertEqual(put.call_args.kwargs["json"]["content"], "کپشن تازه")
-        self.assertEqual(put.call_args.kwargs["json"]["scheduledFor"], "2026-10-14T19:00:00")
+        self.assertEqual(
+            put.call_args.kwargs["json"]["scheduledFor"],
+            "2026-10-14T19:00:00+03:30",
+        )
+        self.assertEqual(put.call_args.kwargs["json"]["timezone"], "Asia/Tehran")
         self.assertEqual(
             put.call_args.kwargs["json"]["platforms"][0]["platformSpecificData"],
             {

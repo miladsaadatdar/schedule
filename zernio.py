@@ -33,6 +33,7 @@ R2_BUCKET = os.getenv("R2_BUCKET")
 R2_ACCESS_KEY_ID = os.getenv("R2_ACCESS_KEY_ID")
 R2_SECRET_ACCESS_KEY = os.getenv("R2_SECRET_ACCESS_KEY")
 R2_PUBLIC_URL = os.getenv("R2_PUBLIC_URL")
+
 TELEGRAM_API_ID = os.getenv("TELEGRAM_API_ID")
 TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH")
 
@@ -46,6 +47,18 @@ R2_CONFIG_VALUES = (
 )
 R2_STORAGE_CONFIGURED = all(R2_CONFIG_VALUES)
 R2_STORAGE_PARTIAL = any(R2_CONFIG_VALUES) and not R2_STORAGE_CONFIGURED
+
+TEHRAN_TIMEZONE = timezone(timedelta(hours=3, minutes=30))
+
+
+def _schedule_time_with_offset(schedule_time):
+    """Make local Tehran schedule times unambiguous for Zernio."""
+    parsed_time = datetime.fromisoformat(schedule_time)
+    if parsed_time.tzinfo is None:
+        parsed_time = parsed_time.replace(tzinfo=TEHRAN_TIMEZONE)
+    return parsed_time.isoformat(timespec="seconds")
+
+
 print(
     f"[STARTUP {BOT_VERSION}] STORAGE="
     f"{'R2' if R2_STORAGE_CONFIGURED else 'ZERNIO' if ZERNIO_API_KEYS else 'SUPABASE'} "
@@ -541,7 +554,7 @@ def schedule_post_on_zernio(caption, media_items, schedule_time_iso, account_id,
             payload["mediaItems"] = media_items
 
         if schedule_time_iso:
-            payload["scheduledFor"] = schedule_time_iso
+            payload["scheduledFor"] = _schedule_time_with_offset(schedule_time_iso)
             payload["timezone"] = "Asia/Tehran"
         else:
             payload["publishNow"] = True
@@ -606,7 +619,7 @@ def update_scheduled_post(post_id, account_id, api_key, content=None,
     if content is not None:
         payload["content"] = content
     if scheduled_for is not None:
-        payload["scheduledFor"] = scheduled_for
+        payload["scheduledFor"] = _schedule_time_with_offset(scheduled_for)
         payload["timezone"] = "Asia/Tehran"
     if cover_url is not None:
         platform_data = {"instagramThumbnail": cover_url}
