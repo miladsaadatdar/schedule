@@ -937,6 +937,10 @@ def cb_content_model_pick(call):
 
 
 def show_caption_mode_picker(user_id):
+    with user_data_lock:
+        data = user_data.get(user_id)
+        if data and not data.get("caption_approved"):
+            data["caption_stage"] = "choosing_mode"
     markup = types.InlineKeyboardMarkup()
     markup.add(types.InlineKeyboardButton(
         "✨ تولید کپشن بر اساس موضوع", callback_data="caption_auto"
@@ -950,9 +954,26 @@ def show_caption_mode_picker(user_id):
 @bot.callback_query_handler(func=lambda c: c.data in ("caption_auto", "caption_manual"))
 def cb_caption_mode(call):
     user_id = call.message.chat.id
-    data = user_data.get(user_id)
-    if not data or not data.get("account_id"):
-        bot.answer_callback_query(call.id, "فرایند زمان‌بندی پیدا نشد.", show_alert=True)
+    failure = None
+    with user_data_lock:
+        data = user_data.get(user_id)
+        if not data or not data.get("account_id"):
+            failure = "فرایند زمان‌بندی پیدا نشد."
+        else:
+            stage = data.get("caption_stage")
+        if not failure and (
+            data.get("caption_approved")
+            or stage not in (None, "choosing_mode", "generation_failed")
+        ):
+            failure = "این مرحله کپشن تمام شده یا منقضی شده است."
+        elif not failure and call.data == "caption_manual":
+            data["caption_stage"] = "manual"
+        elif not failure and stage == "generation_failed":
+            failure = "این گزینه دیگر فعال نیست؛ از پیام آخر استفاده کن."
+        elif not failure:
+            data["caption_stage"] = "choosing_topic"
+    if failure:
+        bot.answer_callback_query(call.id, failure, show_alert=True)
         return
     bot.delete_message(user_id, call.message.message_id)
     if call.data == "caption_manual":
@@ -964,11 +985,17 @@ def cb_caption_mode(call):
                 user_id, data["account_id"], data["account_key_index"]
             )
         except CaptionWriterError as error:
+            with user_data_lock:
+                if user_data.get(user_id) is data and not data.get("caption_approved"):
+                    data["caption_stage"] = "generation_failed"
             bot.send_message(user_id, f"❌ {error}")
             bot.answer_callback_query(call.id)
             return
         if not template:
-            data["awaiting_caption_template"] = True
+            with user_data_lock:
+                if user_data.get(user_id) is data and not data.get("caption_approved"):
+                    data["awaiting_caption_template"] = True
+                    data["caption_stage"] = "awaiting_template"
             _show_template_editor(
                 user_id,
                 data["account_id"],
@@ -982,7 +1009,11 @@ def cb_caption_mode(call):
 
 
 def _ask_caption_topic(user_id):
-    data = user_data.get(user_id, {})
+    with user_data_lock:
+        data = user_data.get(user_id, {})
+        if data.get("caption_approved"):
+            return
+        data["caption_stage"] = "awaiting_topic"
     topic = _get_video_caption_topic(data.get("files", []))
     if topic:
         _generate_caption_from_topic(user_id, topic)
@@ -1006,9 +1037,16 @@ def step_caption_topic(message):
     if not topic:
         _ask_caption_topic(user_id)
         return
-    data = user_data.get(user_id)
-    if not data or not data.get("account_id"):
-        bot.send_message(user_id, "فرایند زمان‌بندی منقضی شده است؛ دوباره شروع کن.")
+    with user_data_lock:
+        data = user_data.get(user_id)
+        if not data or not data.get("account_id"):
+            failure = "فرایند زمان‌بندی منقضی شده است؛ دوباره شروع کن."
+        elif data.get("caption_approved"):
+            failure = "کپشن تأییدشده تغییر نمی‌کند."
+        else:
+            failure = None
+    if failure:
+        bot.send_message(user_id, failure)
         return
     _generate_caption_from_topic(user_id, topic)
 
@@ -1027,16 +1065,39 @@ def _get_video_caption_topic(files):
 
 
 def _generate_caption_from_topic(user_id, topic):
-    data = user_data.get(user_id)
-    if not data or not data.get("account_id"):
+    unavailable = False
+    with user_data_lock:
+        data = user_data.get(user_id)
+        if not data or not data.get("account_id"):
+            unavailable = True
+        elif data.get("caption_approved") or data.get("caption_stage") in (
+            "manual", "refining", "preview", "approved"
+        ):
+            return
+        else:
+            generation_id = data.get("_caption_generation_id", 0) + 1
+            data["_caption_generation_id"] = generation_id
+            data["caption_stage"] = "generating"
+            account_id = data["account_id"]
+            key_index = data["account_key_index"]
+    if unavailable:
         bot.send_message(user_id, "فرایند زمان‌بندی منقضی شده است؛ دوباره شروع کن.")
         return
     try:
-        template = get_caption_template(
-            user_id, data["account_id"], data["account_key_index"]
-        )
+        template = get_caption_template(user_id, account_id, key_index)
         caption = generate_caption(topic, template)
     except CaptionWriterError as error:
+        with user_data_lock:
+            active = (
+                user_data.get(user_id) is data
+                and data.get("_caption_generation_id") == generation_id
+                and data.get("caption_stage") == "generating"
+                and not data.get("caption_approved")
+            )
+            if active:
+                data["caption_stage"] = "generation_failed"
+        if not active:
+            return
         markup = types.InlineKeyboardMarkup()
         markup.add(types.InlineKeyboardButton(
             "🔄 تلاش دوباره", callback_data="caption_regenerate"
@@ -1046,8 +1107,17 @@ def _generate_caption_from_topic(user_id, topic):
         ))
         bot.send_message(user_id, f"❌ {error}", reply_markup=markup)
         return
-    data["caption"] = caption
-    data["caption_topic"] = topic
+    with user_data_lock:
+        if (
+            user_data.get(user_id) is not data
+            or data.get("_caption_generation_id") != generation_id
+            or data.get("caption_stage") != "generating"
+            or data.get("caption_approved")
+        ):
+            return
+        data["caption"] = caption
+        data["caption_topic"] = topic
+        data["caption_stage"] = "preview"
     _show_caption_preview(user_id, caption)
 
 
@@ -1073,9 +1143,31 @@ def _show_caption_preview(user_id, caption):
 ))
 def cb_caption_result(call):
     user_id = call.message.chat.id
-    data = user_data.get(user_id)
-    if not data:
-        bot.answer_callback_query(call.id, "فرایند زمان‌بندی پیدا نشد.", show_alert=True)
+    failure = None
+    with user_data_lock:
+        data = user_data.get(user_id)
+        if not data:
+            failure = "فرایند زمان‌بندی پیدا نشد."
+        elif data.get("caption_approved"):
+            failure = "کپشن تأییدشده تغییر نمی‌کند."
+        else:
+            stage = data.get("caption_stage")
+            if stage == "preview":
+                if call.data == "caption_accept":
+                    data["caption_approved"] = True
+                    data["caption_stage"] = "approved"
+                elif call.data == "caption_refine":
+                    data["caption_stage"] = "refining"
+                elif call.data == "caption_edit_generated":
+                    data["caption_stage"] = "manual"
+                else:
+                    data["caption_stage"] = "generating"
+            elif stage == "generation_failed" and call.data == "caption_regenerate":
+                data["caption_stage"] = "generating"
+            else:
+                failure = "این پیشنهاد دیگر فعال نیست؛ پیام آخر را بررسی کن."
+    if failure:
+        bot.answer_callback_query(call.id, failure, show_alert=True)
         return
     bot.delete_message(user_id, call.message.message_id)
     if call.data == "caption_accept":
@@ -1091,9 +1183,10 @@ def cb_caption_result(call):
         message = bot.send_message(user_id, "کپشن دلخواهت را بفرست:")
         bot.register_next_step_handler(message, step_caption)
     else:
-        topic = data.get("caption_topic") or _get_video_caption_topic(
-            data.get("files", [])
-        )
+        with user_data_lock:
+            topic = data.get("caption_topic") or _get_video_caption_topic(
+                data.get("files", [])
+            )
         if topic:
             _generate_caption_from_topic(user_id, topic)
         else:
@@ -1111,26 +1204,42 @@ def step_caption_revision(message):
         bot.register_next_step_handler(prompt, step_caption_revision)
         return
 
-    data = user_data.get(user_id)
-    if (
-        not data
-        or not data.get("account_id")
-        or not data.get("caption")
-        or not data.get("caption_topic")
-    ):
+    with user_data_lock:
+        data = user_data.get(user_id)
+        if (
+            not data
+            or not data.get("account_id")
+            or not data.get("caption")
+            or not data.get("caption_topic")
+            or data.get("caption_approved")
+            or data.get("caption_stage") != "refining"
+        ):
+            data = None
+        else:
+            account_id = data["account_id"]
+            key_index = data["account_key_index"]
+            previous_caption = data["caption"]
+            topic = data["caption_topic"]
+    if not data:
         bot.send_message(user_id, "کپشن قبلی پیدا نشد؛ دوباره تولیدش کن.")
         return
     try:
-        template = get_caption_template(
-            user_id, data["account_id"], data["account_key_index"]
-        )
+        template = get_caption_template(user_id, account_id, key_index)
         caption = generate_caption(
-            data["caption_topic"],
+            topic,
             template,
-            previous_caption=data["caption"],
+            previous_caption=previous_caption,
             revision_instructions=instructions,
         )
     except CaptionWriterError as error:
+        with user_data_lock:
+            still_refining = (
+                user_data.get(user_id) is data
+                and data.get("caption_stage") == "refining"
+                and not data.get("caption_approved")
+            )
+        if not still_refining:
+            return
         bot.send_message(user_id, f"❌ {error}")
         prompt = bot.send_message(
             user_id, "توضیح اصلاح را دوباره بفرست یا /cancel بزن:"
@@ -1138,8 +1247,16 @@ def step_caption_revision(message):
         bot.register_next_step_handler(prompt, step_caption_revision)
         return
 
-    data["caption"] = caption
-    data["caption_revision_instructions"] = instructions
+    with user_data_lock:
+        if (
+            user_data.get(user_id) is not data
+            or data.get("caption_stage") != "refining"
+            or data.get("caption_approved")
+        ):
+            return
+        data["caption"] = caption
+        data["caption_revision_instructions"] = instructions
+        data["caption_stage"] = "preview"
     _show_caption_preview(user_id, caption)
 
 
@@ -1152,7 +1269,27 @@ def step_caption(message):
         msg = bot.send_message(user_id, "در مرحله نوشتن کپشن هستی؛ متن کپشن را بفرست.")
         bot.register_next_step_handler(msg, step_caption)
         return
-    user_data[user_id]['caption'] = message.text
+    caption = message.text or ""
+    if not caption.strip():
+        msg = bot.send_message(user_id, "کپشن نمی‌تواند خالی باشد؛ متن را دوباره بفرست.")
+        bot.register_next_step_handler(msg, step_caption)
+        return
+    rejection = False
+    with user_data_lock:
+        data = user_data.get(user_id)
+        if (
+            not data
+            or data.get("caption_approved")
+            or data.get("caption_stage") != "manual"
+        ):
+            rejection = True
+        else:
+            data["caption"] = caption
+            data["caption_approved"] = True
+            data["caption_stage"] = "approved"
+    if rejection:
+        bot.send_message(user_id, "کپشن تأییدشده تغییر نمی‌کند.")
+        return
     show_publish_picker(user_id)
 
 
@@ -1699,6 +1836,44 @@ def _process_post_in_background(user_id, post, data):
             f"📅 {data.get('schedule_display', '')}",
         )
     except ZernioScheduleOutcomeUnknown as error:
+        if (
+            post_type != "story"
+            and not data.get("schedule_publish_now")
+            and schedule_iso
+            and account_id
+            and data.get("zernio_api_key")
+        ):
+            match = find_scheduled_post(
+                account_id,
+                data.get("caption", ""),
+                schedule_iso,
+                data["zernio_api_key"],
+            )
+            if match:
+                remote_id, remote_type = match
+                persisted = update_post_fields(
+                    user_id,
+                    post_id,
+                    status="pending",
+                    error_message=None,
+                    zernio_post_id=remote_id,
+                    media_items=media_items,
+                    post_type=remote_type,
+                )
+                if persisted:
+                    _notify_confirm_failure(
+                        user_id,
+                        f"✅ پست {post_id} در زرنیو پیدا و زمان‌بندی آن تأیید شد!\n"
+                        f"📱 {data.get('account_name', '?')}\n"
+                        f"📅 {data.get('schedule_display', '')}",
+                    )
+                else:
+                    _notify_confirm_failure(
+                        user_id,
+                        f"⚠️ پست {post_id} در زرنیو پیدا شد، اما ذخیرهٔ نتیجه در ربات "
+                        "ناموفق بود. وضعیت را در «لیست پست‌ها» بررسی کن.",
+                    )
+                return
         message = (
             f"{error.user_message} ممکن است پست در زرنیو ثبت شده باشد؛ "
             "برای جلوگیری از تکرار، وضعیت را در زرنیو بررسی کن."

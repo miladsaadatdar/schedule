@@ -266,9 +266,10 @@ class MediaUploadTests(unittest.TestCase):
             ok=True,
             json=lambda: {"post": {"_id": "zernio-post-123"}},
         )
+        caption = "  کپشن تأییدشده\nخط دوم  "
 
         success, details = zernio.schedule_post_on_zernio(
-            "caption",
+            caption,
             [{"type": "video", "url": "https://public.example/video.mp4"}],
             "2026-10-14T12:00:00",
             "account-id",
@@ -280,6 +281,7 @@ class MediaUploadTests(unittest.TestCase):
         self.assertTrue(success)
         self.assertEqual(details["post_id"], "zernio-post-123")
         self.assertEqual(post.call_args.kwargs["headers"]["Idempotency-Key"], "post-key")
+        self.assertEqual(post.call_args.kwargs["json"]["content"], caption)
 
     @patch("zernio.requests.put")
     def test_update_scheduled_post_sends_caption_time_and_trial_cover(self, put):

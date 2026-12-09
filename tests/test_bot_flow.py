@@ -392,6 +392,7 @@ class BotFlowTests(unittest.TestCase):
             "account_key_index": 0,
             "caption_topic": "معرفی محصول",
             "caption": "پیشنهاد قبلی",
+            "caption_stage": "refining",
         }
 
         with patch.object(
@@ -424,7 +425,10 @@ class BotFlowTests(unittest.TestCase):
 
     def test_caption_preview_offers_refinement_prompt(self):
         user_id = 123
-        bot.user_data[user_id] = {"caption": "پیشنهاد قبلی"}
+        bot.user_data[user_id] = {
+            "caption": "پیشنهاد قبلی",
+            "caption_stage": "preview",
+        }
         call = python_types.SimpleNamespace(
             id="callback",
             data="caption_refine",
@@ -437,6 +441,78 @@ class BotFlowTests(unittest.TestCase):
 
         self.assertIn("اصلاحش می‌کنم", bot.bot.sent_messages[-1][1])
         self.assertEqual(bot.bot.next_steps[-1][1], bot.step_caption_revision)
+
+    def test_approved_caption_rejects_stale_change_callbacks(self):
+        user_id = 123
+        caption = "کپشن تأییدشده"
+        bot.user_data[user_id] = {
+            "caption": caption,
+            "caption_topic": "موضوع",
+            "caption_stage": "preview",
+        }
+        call = python_types.SimpleNamespace(
+            id="accept",
+            data="caption_accept",
+            message=python_types.SimpleNamespace(
+                chat=python_types.SimpleNamespace(id=user_id), message_id=55
+            ),
+        )
+
+        with patch.object(bot, "show_publish_picker") as show_picker:
+            bot.cb_caption_result(call)
+
+        self.assertTrue(bot.user_data[user_id]["caption_approved"])
+        self.assertEqual(bot.user_data[user_id]["caption"], caption)
+        show_picker.assert_called_once_with(user_id)
+
+        call.id = "stale-regenerate"
+        call.data = "caption_regenerate"
+        with patch.object(bot, "_generate_caption_from_topic") as generate:
+            bot.cb_caption_result(call)
+
+        generate.assert_not_called()
+        self.assertEqual(bot.user_data[user_id]["caption"], caption)
+        self.assertIn(
+            "کپشن تأییدشده تغییر نمی‌کند.",
+            bot.bot.answered_callbacks[-1][1],
+        )
+
+    def test_late_caption_generation_cannot_replace_approved_text(self):
+        user_id = 123
+        caption = "کپشن تأییدشده"
+        data = {
+            "account_id": "page-1",
+            "account_key_index": 0,
+            "caption": caption,
+        }
+        bot.user_data[user_id] = data
+
+        def finish_after_approval(*_args, **_kwargs):
+            data["caption_approved"] = True
+            data["caption_stage"] = "approved"
+            return "متن جایگزین"
+
+        with patch.object(
+            bot, "get_caption_template", return_value="نمونه"
+        ), patch.object(
+            bot, "generate_caption", side_effect=finish_after_approval
+        ):
+            bot._generate_caption_from_topic(user_id, "موضوع")
+
+        self.assertEqual(data["caption"], caption)
+        self.assertFalse(bot.bot.sent_messages)
+
+    def test_manual_caption_is_preserved_exactly_when_approved(self):
+        user_id = 123
+        caption = "  کپشن دقیق\nخط دوم  "
+        bot.user_data[user_id] = {"caption_stage": "manual"}
+
+        with patch.object(bot, "show_publish_picker") as show_picker:
+            bot.step_caption(self.message(user_id, text=caption))
+
+        self.assertEqual(bot.user_data[user_id]["caption"], caption)
+        self.assertTrue(bot.user_data[user_id]["caption_approved"])
+        show_picker.assert_called_once_with(user_id)
 
     def test_template_generation_error_prompts_user_again(self):
         user_id = 123
@@ -1122,11 +1198,12 @@ class BotFlowTests(unittest.TestCase):
 
     def test_confirm_publishes_now_instead_of_scheduling_for_current_timestamp(self):
         user_id = 123
+        caption = "  کپشن تأییدشده\nخط دوم  "
         bot.user_data[user_id] = {
             "files": [{"file_id": "video", "type": "video", "message_id": 1}],
             "account_id": "page-1",
             "account_name": "پیج فروشگاه",
-            "caption": "کپشن",
+            "caption": caption,
             "schedule_display": "همین الان",
             "schedule_iso": "2026-12-04T10:30:00",
             "schedule_publish_now": True,
@@ -1154,10 +1231,11 @@ class BotFlowTests(unittest.TestCase):
             bot.cb_confirm(call)
 
         self.assertEqual(schedule.call_args.args[2], None)
+        self.assertEqual(schedule.call_args.args[0], caption)
         save_post.assert_called_once_with(
             user_id,
             "پیج فروشگاه",
-            "کپشن",
+            caption,
             "همین الان",
             account_id="page-1",
             schedule_iso="2026-12-04T10:30:00",
@@ -1219,6 +1297,57 @@ class BotFlowTests(unittest.TestCase):
         ))
         self.assertTrue(any(
             "وضعیت را در زرنیو بررسی کن" in text
+            for _, text, _ in bot.bot.sent_messages
+        ))
+
+    def test_unknown_schedule_outcome_is_reconciled_without_resending(self):
+        user_id = 123
+        caption = "  کپشن تأییدشده\nخط دوم  "
+        post = {"id": 11, "idempotency_key": "stable-key"}
+        data = {
+            "files": [{"file_id": "video", "type": "video", "message_id": 1}],
+            "account_id": "page-1",
+            "account_name": "پیج فروشگاه",
+            "account_key_index": 0,
+            "zernio_api_key": "api-key",
+            "caption": caption,
+            "schedule_iso": "2026-12-10T19:00:00",
+            "schedule_display": "پنج‌شنبه ساعت ۱۹",
+            "post_type": "feed",
+        }
+
+        with patch.object(
+            bot, "upload_media", return_value=("media-url", "")
+        ), patch.object(
+            bot,
+            "schedule_post_on_zernio",
+            side_effect=bot.ZernioScheduleOutcomeUnknown("قطع ارتباط"),
+        ) as schedule, patch.object(
+            bot, "find_scheduled_post", return_value=("remote-11", "feed")
+        ) as find_post, patch.object(
+            bot, "update_post_fields", return_value=True
+        ) as update_fields:
+            bot._process_post_in_background(user_id, post, data)
+
+        self.assertEqual(schedule.call_args.args[0], caption)
+        find_post.assert_called_once_with(
+            "page-1", caption, "2026-12-10T19:00:00", "api-key"
+        )
+        update_fields.assert_any_call(
+            user_id,
+            11,
+            status="pending",
+            error_message=None,
+            zernio_post_id="remote-11",
+            media_items=[{"type": "video", "url": "media-url"}],
+            post_type="feed",
+        )
+        self.assertTrue(any(
+            "در زرنیو پیدا و زمان‌بندی آن تأیید شد" in text
+            for _, text, _ in bot.bot.sent_messages
+        ))
+        self.assertFalse(any(
+            "برای جلوگیری از تکرار" in text
             for _, text, _ in bot.bot.sent_messages
         ))
 
