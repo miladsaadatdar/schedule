@@ -28,6 +28,7 @@ def _load_zernio_keys():
         if suffix.isdigit() and value:
             numbered.append((int(suffix), value))
     env_keys = ([env_key] if env_key else []) + [v for _, v in sorted(numbered)]
+    print(f"[db] env vars: {len(env_keys)} keys, {len(set(env_keys))} unique")
 
     if not DATABASE_URL:
         return env_keys
@@ -64,6 +65,18 @@ def _load_zernio_keys():
             db_keys = [row[0] for row in cur.fetchall()]
         conn.close()
 
+        if env_keys:
+            # This bot has env vars — always use them so key_index stays
+            # consistent with how accounts were discovered.  The DB is for
+            # other bots that do NOT carry the keys in env vars.
+            if len(db_keys) != len(env_keys):
+                print(
+                    f"[db] env has {len(env_keys)} keys, DB has "
+                    f"{len(db_keys)}; using env order"
+                )
+            else:
+                print(f"[db] {len(db_keys)} keys in DB, using env order")
+            return env_keys
         if db_keys:
             print(f"[db] Loaded {len(db_keys)} Zernio API keys from Postgres")
             return db_keys
@@ -455,7 +468,11 @@ def _upload_to_zernio(data, file_name, content_type, api_key):
             timeout=30,
         )
         if not presign.ok:
-            print(f"[upload] Zernio presign failed: HTTP {presign.status_code}")
+            try:
+                err_body = presign.json()
+            except Exception:
+                err_body = presign.text[:500]
+            print(f"[upload] Zernio presign failed: HTTP {presign.status_code} — {err_body}")
             return "", (
                 f"زرنیو نشانی آپلود رسانه را نساخت (HTTP {presign.status_code})؛ "
                 "کلید API و دسترسی حساب را بررسی کنید."
