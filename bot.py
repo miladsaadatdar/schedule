@@ -836,10 +836,12 @@ def cb_account(call):
         user_id = call.message.chat.id
         _, key_index, acc_id = call.data.split('_', 2)
         key_index = int(key_index)
-        from zernio import ZERNIO_API_KEYS
+        from zernio import resolve_api_key
         user_data[user_id]['account_id'] = acc_id
         user_data[user_id]['account_key_index'] = key_index
-        user_data[user_id]['zernio_api_key'] = ZERNIO_API_KEYS[key_index]
+        user_data[user_id]['zernio_api_key'] = resolve_api_key(
+            account_id=acc_id, key_index=key_index,
+        )
         acc_name = acc_id
         if call.message.reply_markup:
             for row in call.message.reply_markup.keyboard:
@@ -2085,15 +2087,12 @@ def _save_story_fields(user_id, post_id, **fields):
 
 
 def _get_story_api_key(post, data):
-    if data.get("zernio_api_key"):
-        return data["zernio_api_key"]
-    from zernio import ZERNIO_API_KEYS
-
-    try:
-        index = int(post.get("account_key_index", 0))
-    except (TypeError, ValueError):
-        return None
-    return ZERNIO_API_KEYS[index] if 0 <= index < len(ZERNIO_API_KEYS) else None
+    from zernio import resolve_api_key
+    return resolve_api_key(
+        account_id=post.get("account_id") or data.get("account_id"),
+        api_key=data.get("zernio_api_key"),
+        key_index=post.get("account_key_index"),
+    )
 
 
 def _wait_for_story_publish(
@@ -2317,40 +2316,46 @@ def _resolve_zernio_post(user_id, post):
     if not post.get("account_id") or not post.get("schedule_iso"):
         return None
 
-    from zernio import ZERNIO_API_KEYS
+    from zernio import resolve_api_key, ZERNIO_API_KEYS
 
-    saved_index = post.get("account_key_index")
-    if saved_index is None:
-        key_indexes = range(len(ZERNIO_API_KEYS))
-    else:
-        try:
-            key_indexes = [int(saved_index)]
-        except (TypeError, ValueError):
-            return None
+    # First try account_id map, then saved key_index, then brute-force
+    resolved = resolve_api_key(
+        account_id=post.get("account_id"),
+        key_index=post.get("account_key_index"),
+    )
+    if resolved:
+        match = find_scheduled_post(
+            post["account_id"],
+            post.get("caption", ""),
+            post["schedule_iso"],
+            resolved,
+        )
+        if match:
+            remote_id, post_type = match
+            update_post_fields(
+                user_id, post["id"],
+                zernio_post_id=remote_id, post_type=post_type,
+            )
+            post.update({"zernio_post_id": remote_id, "post_type": post_type})
+            return post
 
-    for key_index in key_indexes:
-        if key_index < 0 or key_index >= len(ZERNIO_API_KEYS):
+    # Brute-force: try every key (only when map didn't help)
+    for api_key in ZERNIO_API_KEYS:
+        if api_key == resolved:
             continue
         match = find_scheduled_post(
             post["account_id"],
             post.get("caption", ""),
             post["schedule_iso"],
-            ZERNIO_API_KEYS[key_index],
+            api_key,
         )
         if match:
             remote_id, post_type = match
             update_post_fields(
-                user_id,
-                post["id"],
-                zernio_post_id=remote_id,
-                post_type=post_type,
-                account_key_index=key_index,
+                user_id, post["id"],
+                zernio_post_id=remote_id, post_type=post_type,
             )
-            post.update({
-                "zernio_post_id": remote_id,
-                "post_type": post_type,
-                "account_key_index": key_index,
-            })
+            post.update({"zernio_post_id": remote_id, "post_type": post_type})
             return post
     return None
 
@@ -2534,14 +2539,15 @@ def _update_post_in_background(user_id, post, update_values, cover_file):
 
 
 def _apply_post_update(user_id, post, update_values, cover_file):
-    from zernio import ZERNIO_API_KEYS
+    from zernio import resolve_api_key
 
     post_id = post["id"]
-    try:
-        key_index = int(post.get("account_key_index", 0))
-    except (TypeError, ValueError):
-        key_index = -1
-    if key_index < 0 or key_index >= len(ZERNIO_API_KEYS):
+    api_key = resolve_api_key(
+        account_id=post.get("account_id"),
+        api_key=post.get("zernio_api_key"),
+        key_index=post.get("account_key_index"),
+    )
+    if not api_key:
         error = "کلید زرنیو برای این پیج پیدا نشد."
         update_post_fields(user_id, post_id, error_message=error)
         _notify_confirm_failure(user_id, f"❌ پست {post_id}: {error}")
@@ -2550,7 +2556,7 @@ def _apply_post_update(user_id, post, update_values, cover_file):
     cover_url = None
     if cover_file:
         cover_url, error = upload_media(
-            bot, cover_file, "image", api_key=ZERNIO_API_KEYS[key_index]
+            bot, cover_file, "image", api_key=api_key
         )
         if not cover_url:
             update_post_fields(user_id, post_id, error_message=f"آپلود کاور: {error}")
@@ -2562,7 +2568,7 @@ def _apply_post_update(user_id, post, update_values, cover_file):
     success, response = update_scheduled_post(
         post["zernio_post_id"],
         post.get("account_id"),
-        ZERNIO_API_KEYS[key_index],
+        api_key,
         content=update_values.get("content"),
         scheduled_for=update_values.get("scheduled_for"),
         cover_url=cover_url,

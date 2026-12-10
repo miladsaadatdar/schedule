@@ -159,8 +159,14 @@ class ZernioScheduleOutcomeUnknown(Exception):
         self.user_message = user_message
 
 
+# Maps account_id → api_key string.  Populated by get_zernio_accounts().
+ACCOUNT_KEY_MAP: dict[str, str] = {}
+
+
 def get_zernio_accounts():
+    global ACCOUNT_KEY_MAP
     accounts = []
+    new_map: dict[str, str] = {}
     for key_index, api_key in enumerate(ZERNIO_API_KEYS):
         try:
             resp = requests.get(
@@ -173,10 +179,35 @@ def get_zernio_accounts():
                 continue
             for account in resp.json().get("accounts", []):
                 account["_zernio_key_index"] = key_index
+                account["_zernio_api_key"] = api_key
+                acc_id = account.get("id") or account.get("_id") or ""
+                if acc_id:
+                    new_map[acc_id] = api_key
                 accounts.append(account)
         except Exception as e:
             print(f"[accounts] key {key_index + 1} error: {e}")
+    ACCOUNT_KEY_MAP = new_map
+    print(f"[accounts] mapped {len(new_map)} account(s) to their API keys")
     return accounts
+
+
+def resolve_api_key(account_id=None, api_key=None, key_index=None):
+    """Get the correct API key for an account, with multiple fallbacks.
+
+    Priority: explicit api_key > ACCOUNT_KEY_MAP[account_id] > ZERNIO_API_KEYS[key_index]
+    """
+    if api_key:
+        return api_key
+    if account_id and account_id in ACCOUNT_KEY_MAP:
+        return ACCOUNT_KEY_MAP[account_id]
+    if key_index is not None:
+        try:
+            idx = int(key_index)
+            if 0 <= idx < len(ZERNIO_API_KEYS):
+                return ZERNIO_API_KEYS[idx]
+        except (TypeError, ValueError):
+            pass
+    return ZERNIO_API_KEYS[0] if ZERNIO_API_KEYS else None
 
 def _is_telegram_file_too_big(error):
     details = [str(error)]
