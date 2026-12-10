@@ -694,7 +694,14 @@ def schedule_post_on_zernio(caption, media_items, schedule_time_iso, account_id,
             json=payload,
             timeout=30,
         )
-        print(f"[schedule] HTTP {resp.status_code}")
+        if not resp.ok:
+            try:
+                err_body = resp.json()
+            except Exception:
+                err_body = resp.text[:500]
+            print(f"[schedule] HTTP {resp.status_code} — {err_body}")
+        else:
+            print(f"[schedule] HTTP {resp.status_code}")
         if resp.status_code >= 500:
             raise ZernioScheduleOutcomeUnknown(
                 f"زرنیو خطای سرور داد (HTTP {resp.status_code}) و مشخص نیست درخواست ثبت شده یا نه."
