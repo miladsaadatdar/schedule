@@ -51,6 +51,8 @@ from content_models import (
     rename_content_model,
 )
 
+from zernio import _shared_config
+
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 
@@ -62,7 +64,8 @@ template_setup_data = {}
 content_model_setup_data = {}
 post_edit_data = {}
 
-ALLOWED_USERS = [int(x) for x in os.getenv("ALLOWED_USERS", "").split(",") if x.strip()]
+_allowed_str = _shared_config("allowed_telegram_users", "ALLOWED_USERS")
+ALLOWED_USERS = [int(x) for x in _allowed_str.split(",") if x.strip()]
 
 TEHRAN_OFFSET = timedelta(hours=3, minutes=30)
 

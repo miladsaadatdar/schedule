@@ -74,6 +74,28 @@ def _load_zernio_keys():
 
 
 ZERNIO_API_KEYS = _load_zernio_keys()
+
+
+def _shared_config(db_key, env_key):
+    """Read from shared_config table in Postgres, fall back to env var."""
+    env_val = os.getenv(env_key, "")
+    if not DATABASE_URL:
+        return env_val
+    try:
+        import psycopg2
+        conn = psycopg2.connect(DATABASE_URL)
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute("SELECT value FROM shared_config WHERE key = %s", (db_key,))
+            row = cur.fetchone()
+        conn.close()
+        if row and row[0]:
+            return row[0]
+    except Exception:
+        pass
+    return env_val
+
+
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
@@ -83,8 +105,8 @@ R2_ACCESS_KEY_ID = os.getenv("R2_ACCESS_KEY_ID")
 R2_SECRET_ACCESS_KEY = os.getenv("R2_SECRET_ACCESS_KEY")
 R2_PUBLIC_URL = os.getenv("R2_PUBLIC_URL")
 
-TELEGRAM_API_ID = os.getenv("TELEGRAM_API_ID")
-TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH")
+TELEGRAM_API_ID = _shared_config("telegram_api_id", "TELEGRAM_API_ID")
+TELEGRAM_API_HASH = _shared_config("telegram_api_hash", "TELEGRAM_API_HASH")
 
 BOT_VERSION = "v12"
 R2_CONFIG_VALUES = (
