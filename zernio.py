@@ -13,18 +13,67 @@ import uuid
 import requests
 import boto3
 
-ZERNIO_API_KEY = os.getenv("ZERNIO_API_KEY")
-_ZERNIO_API_KEY_PREFIX = "ZERNIO_API_KEY_"
-_numbered_zernio_api_keys = []
-for _name, _value in os.environ.items():
-    _suffix = _name[len(_ZERNIO_API_KEY_PREFIX):] if _name.startswith(
-        _ZERNIO_API_KEY_PREFIX
-    ) else ""
-    if _suffix.isdigit() and _value:
-        _numbered_zernio_api_keys.append((int(_suffix), _value))
-ZERNIO_API_KEYS = ([ZERNIO_API_KEY] if ZERNIO_API_KEY else []) + [
-    value for _, value in sorted(_numbered_zernio_api_keys)
-]
+DATABASE_URL = os.getenv("DATABASE_URL", "")
+
+
+def _load_zernio_keys():
+    """Load Zernio API keys from shared Postgres, falling back to env vars.
+    If env vars are present and the DB table is empty, seed the DB."""
+    # Collect keys from env vars
+    env_key = os.getenv("ZERNIO_API_KEY")
+    prefix = "ZERNIO_API_KEY_"
+    numbered = []
+    for name, value in os.environ.items():
+        suffix = name[len(prefix):] if name.startswith(prefix) else ""
+        if suffix.isdigit() and value:
+            numbered.append((int(suffix), value))
+    env_keys = ([env_key] if env_key else []) + [v for _, v in sorted(numbered)]
+
+    if not DATABASE_URL:
+        return env_keys
+
+    try:
+        import psycopg2
+        conn = psycopg2.connect(DATABASE_URL)
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            # Ensure the table exists
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS zernio_keys (
+                    id SERIAL PRIMARY KEY,
+                    api_key TEXT UNIQUE NOT NULL,
+                    label TEXT DEFAULT '',
+                    created_at TIMESTAMP DEFAULT NOW()
+                )
+            """)
+            # Seed DB from env vars if table is empty
+            if env_keys:
+                cur.execute("SELECT COUNT(*) FROM zernio_keys")
+                count = cur.fetchone()[0]
+                if count == 0:
+                    for i, key in enumerate(env_keys):
+                        label = "primary" if i == 0 else f"key_{i + 1}"
+                        cur.execute(
+                            "INSERT INTO zernio_keys (api_key, label) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                            (key, label),
+                        )
+                    print(f"[db] Seeded {len(env_keys)} Zernio API keys to Postgres")
+
+            # Read keys from DB
+            cur.execute("SELECT api_key FROM zernio_keys ORDER BY id")
+            db_keys = [row[0] for row in cur.fetchall()]
+        conn.close()
+
+        if db_keys:
+            print(f"[db] Loaded {len(db_keys)} Zernio API keys from Postgres")
+            return db_keys
+        return env_keys
+    except Exception as e:
+        print(f"[db] Could not load keys from Postgres ({e}), using env vars")
+        return env_keys
+
+
+ZERNIO_API_KEYS = _load_zernio_keys()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
