@@ -163,10 +163,38 @@ class ZernioScheduleOutcomeUnknown(Exception):
 ACCOUNT_KEY_MAP: dict[str, str] = {}
 
 
+def _fetch_live_accounts(api_key):
+    """Accounts a given Zernio key can see (used to derive account_id when a
+    profile carries only the key)."""
+    try:
+        resp = requests.get(
+            "https://api.zernio.com/v1/accounts",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=15,
+        )
+        if not resp.ok:
+            print(f"[accounts] live fetch failed: HTTP {resp.status_code}")
+            return []
+        out = []
+        for acc in resp.json().get("accounts", []):
+            acc_id = str(acc.get("id") or acc.get("_id") or "").strip()
+            if acc_id:
+                out.append({
+                    "id": acc_id,
+                    "username": acc.get("username") or acc.get("name") or acc_id,
+                })
+        return out
+    except Exception as e:
+        print(f"[accounts] live fetch error: {e}")
+        return []
+
+
 def _profile_accounts_from_db():
     """Read the profiles table and return (accounts, account_id->api_key).
-    Model A: an account exists only if its profile has BOTH a
-    zernio_account_id and a zernio_api_key."""
+    Model A: a profile is usable when it has a zernio_api_key. account_id is
+    optional — if the profile carries one it's used directly; if not, it's
+    derived live from Zernio using that key (Zernio needs a concrete
+    account_id to post/report)."""
     import json as _json
     accounts = []
     key_map: dict[str, str] = {}
@@ -187,20 +215,7 @@ def _profile_accounts_from_db():
         print(f"[accounts] profiles read failed: {e}")
         return accounts, key_map
 
-    for idx, row in enumerate(rows):
-        data = row["data"]
-        if isinstance(data, str):
-            try:
-                data = _json.loads(data)
-            except Exception:
-                data = {}
-        if not isinstance(data, dict):
-            data = {}
-        acc_id = str(data.get("zernio_account_id") or "").strip()
-        api_key = str(data.get("zernio_api_key") or "").strip()
-        if not acc_id or not api_key:
-            continue
-        name = str(data.get("display_name") or row["account"] or acc_id).strip()
+    def _add(acc_id, api_key, name, idx):
         accounts.append({
             "_id": acc_id,
             "id": acc_id,
@@ -211,6 +226,29 @@ def _profile_accounts_from_db():
             "_zernio_api_key": api_key,
         })
         key_map[acc_id] = api_key
+
+    for idx, row in enumerate(rows):
+        data = row["data"]
+        if isinstance(data, str):
+            try:
+                data = _json.loads(data)
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        api_key = str(data.get("zernio_api_key") or "").strip()
+        if not api_key:
+            continue  # the key is what's required
+        name = str(data.get("display_name") or row["account"] or "").strip()
+        acc_id = str(data.get("zernio_account_id") or "").strip()
+        if acc_id:
+            _add(acc_id, api_key, name or acc_id, idx)
+        else:
+            # Derive the account id(s) live from the key.
+            live = _fetch_live_accounts(api_key)
+            for live_acc in live:
+                label = name if (name and len(live) == 1) else (live_acc["username"] or name or live_acc["id"])
+                _add(live_acc["id"], api_key, label, idx)
     return accounts, key_map
 
 
