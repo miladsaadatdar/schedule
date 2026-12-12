@@ -836,12 +836,19 @@ def cb_account(call):
         user_id = call.message.chat.id
         _, key_index, acc_id = call.data.split('_', 2)
         key_index = int(key_index)
-        from zernio import resolve_api_key
+        from zernio import get_api_key_for_account
+        # Model A: the key is read straight from this account's own profile.
+        api_key = get_api_key_for_account(acc_id)
+        if not api_key:
+            bot.send_message(
+                user_id,
+                "❌ این اکانت توی جدول profiles کلیدِ معتبر نداره.\n"
+                "فیلدِ zernio_api_key رو برای همین اکانت پر کن و دوباره امتحان کن.",
+            )
+            return
         user_data[user_id]['account_id'] = acc_id
         user_data[user_id]['account_key_index'] = key_index
-        user_data[user_id]['zernio_api_key'] = resolve_api_key(
-            account_id=acc_id, key_index=key_index,
-        )
+        user_data[user_id]['zernio_api_key'] = api_key
         acc_name = acc_id
         if call.message.reply_markup:
             for row in call.message.reply_markup.keyboard:

@@ -163,43 +163,90 @@ class ZernioScheduleOutcomeUnknown(Exception):
 ACCOUNT_KEY_MAP: dict[str, str] = {}
 
 
-def get_zernio_accounts():
-    global ACCOUNT_KEY_MAP
+def _profile_accounts_from_db():
+    """Read the profiles table and return (accounts, account_id->api_key).
+    Model A: an account exists only if its profile has BOTH a
+    zernio_account_id and a zernio_api_key."""
+    import json as _json
     accounts = []
-    new_map: dict[str, str] = {}
-    for key_index, api_key in enumerate(ZERNIO_API_KEYS):
+    key_map: dict[str, str] = {}
+    if not DATABASE_URL:
+        print("[accounts] no DATABASE_URL; Model A needs Postgres")
+        return accounts, key_map
+    try:
+        import psycopg2
+        import psycopg2.extras
+        conn = psycopg2.connect(DATABASE_URL)
         try:
-            resp = requests.get(
-                "https://api.zernio.com/v1/accounts",
-                headers={"Authorization": f"Bearer {api_key}"},
-                timeout=15,
-            )
-            if not resp.ok:
-                print(f"[accounts] key {key_index + 1} failed: HTTP {resp.status_code}")
-                continue
-            for account in resp.json().get("accounts", []):
-                account["_zernio_key_index"] = key_index
-                account["_zernio_api_key"] = api_key
-                acc_id = account.get("id") or account.get("_id") or ""
-                if acc_id:
-                    new_map[acc_id] = api_key
-                accounts.append(account)
-        except Exception as e:
-            print(f"[accounts] key {key_index + 1} error: {e}")
-    ACCOUNT_KEY_MAP = new_map
-    print(f"[accounts] mapped {len(new_map)} account(s) to their API keys")
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SELECT account, data FROM profiles ORDER BY account")
+                rows = cur.fetchall()
+        finally:
+            conn.close()
+    except Exception as e:
+        print(f"[accounts] profiles read failed: {e}")
+        return accounts, key_map
+
+    for idx, row in enumerate(rows):
+        data = row["data"]
+        if isinstance(data, str):
+            try:
+                data = _json.loads(data)
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        acc_id = str(data.get("zernio_account_id") or "").strip()
+        api_key = str(data.get("zernio_api_key") or "").strip()
+        if not acc_id or not api_key:
+            continue
+        name = str(data.get("display_name") or row["account"] or acc_id).strip()
+        accounts.append({
+            "_id": acc_id,
+            "id": acc_id,
+            "name": name,
+            "username": name,
+            "platform": "instagram",
+            "_zernio_key_index": idx,
+            "_zernio_api_key": api_key,
+        })
+        key_map[acc_id] = api_key
+    return accounts, key_map
+
+
+def get_zernio_accounts():
+    """Model A: accounts come ONLY from the profiles table. Each account is
+    paired with its own key from its own profile, so posting always uses that
+    account's own credentials and can never be mixed with another account."""
+    global ACCOUNT_KEY_MAP
+    accounts, key_map = _profile_accounts_from_db()
+    ACCOUNT_KEY_MAP = key_map
+    print(f"[accounts] Model A: {len(accounts)} account(s) from profiles")
     return accounts
 
 
-def resolve_api_key(account_id=None, api_key=None, key_index=None):
-    """Get the correct API key for an account, with multiple fallbacks.
+def get_api_key_for_account(account_id):
+    """Authoritative key for an account id, read straight from its profile.
+    Returns None if no profile declares that zernio_account_id with a key."""
+    if not account_id:
+        return None
+    _, key_map = _profile_accounts_from_db()
+    return key_map.get(str(account_id).strip())
 
-    Priority: explicit api_key > ACCOUNT_KEY_MAP[account_id] > ZERNIO_API_KEYS[key_index]
+
+def resolve_api_key(account_id=None, api_key=None, key_index=None):
+    """Return the correct API key for an account.
+
+    Priority: explicit api_key > ACCOUNT_KEY_MAP[account_id].
+    SAFETY (Model A): if an account_id is given but has no mapped key, return
+    None — never guess by positional index, because posting with the wrong key
+    would hit the wrong account. The index fallback is only for legacy calls
+    that pass no account_id at all.
     """
     if api_key:
         return api_key
-    if account_id and account_id in ACCOUNT_KEY_MAP:
-        return ACCOUNT_KEY_MAP[account_id]
+    if account_id:
+        return ACCOUNT_KEY_MAP.get(str(account_id).strip())
     if key_index is not None:
         try:
             idx = int(key_index)
