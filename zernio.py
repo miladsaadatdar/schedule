@@ -236,11 +236,12 @@ def _profile_accounts_from_db():
                 data = {}
         if not isinstance(data, dict):
             data = {}
-        api_key = str(data.get("zernio_api_key") or "").strip()
+        # Tolerate the old misspelling (zerno_) alongside the correct zernio_.
+        api_key = str(data.get("zernio_api_key") or data.get("zerno_api_key") or "").strip()
         if not api_key:
             continue  # the key is what's required
         name = str(data.get("display_name") or row["account"] or "").strip()
-        acc_id = str(data.get("zernio_account_id") or "").strip()
+        acc_id = str(data.get("zernio_account_id") or data.get("zerno_account_id") or "").strip()
         if acc_id:
             _add(acc_id, api_key, name or acc_id, idx)
         else:
