@@ -1447,18 +1447,18 @@ def get_available_schedule_slots(user_id, account_id, now=None, limit=6):
     """Return today, tomorrow, and configured weekly slots for this account."""
     now = (now or tehran_now()).replace(tzinfo=None)
     settings = get_schedule_settings(user_id)
-    reserved_dates = get_reserved_schedule_dates(user_id, account_id)
+    reserved_slots = get_reserved_schedule_slots(user_id, account_id)
 
     slots = []
     for day_offset in range(84):
         candidate_date = now.date() + timedelta(days=day_offset)
         if day_offset > 1 and candidate_date.weekday() not in settings["weekdays"]:
             continue
-        if candidate_date in reserved_dates:
-            continue
         for hour in settings["hours"]:
             candidate_time = datetime.combine(candidate_date, time(hour=hour))
             if candidate_time <= now:
+                continue
+            if (candidate_date.isoformat(), hour) in reserved_slots:
                 continue
             slots.append({
                 "date": candidate_date.isoformat(),
@@ -1470,10 +1470,14 @@ def get_available_schedule_slots(user_id, account_id, now=None, limit=6):
     return slots
 
 
-def get_reserved_schedule_dates(user_id, account_id):
+def get_reserved_schedule_slots(user_id, account_id):
+    """Return the exact (date_iso, hour) slots already taken for this page.
+    Reservation is per time-slot, not per day, so a page can have a trial and
+    a post (and a reel) on the same day at different hours. Only the identical
+    date+hour is blocked, to avoid double-booking the same slot."""
     posts = get_user_posts(user_id)
     account_name = user_data.get(user_id, {}).get("account_name")
-    reserved_dates = set()
+    reserved_slots = set()
     for post in posts:
         post_account_id = post.get("account_id")
         if post_account_id:
@@ -1482,16 +1486,20 @@ def get_reserved_schedule_dates(user_id, account_id):
         elif post.get("account") != account_name:
             continue
 
-        schedule_value = post.get("schedule_iso") or post.get("schedule_time", "")
+        schedule_value = str(post.get("schedule_iso") or post.get("schedule_time", ""))
         try:
-            reserved_dates.add(date.fromisoformat(str(schedule_value)[:10]))
-        except ValueError:
+            slot_date = date.fromisoformat(schedule_value[:10]).isoformat()
+            slot_hour = int(schedule_value[11:13])
+        except (ValueError, IndexError):
             continue
-    return reserved_dates
+        reserved_slots.add((slot_date, slot_hour))
+    return reserved_slots
 
 
 def is_schedule_date_available(user_id, account_id, scheduled_date):
-    return scheduled_date not in get_reserved_schedule_dates(user_id, account_id)
+    # "Publish now" is instantaneous and no longer limited by same-day posts;
+    # a page may publish a trial and a post on the same day.
+    return True
 
 
 def get_selectable_schedule_slots(user_id, account_id):
