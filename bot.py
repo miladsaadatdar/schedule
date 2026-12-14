@@ -64,8 +64,39 @@ template_setup_data = {}
 content_model_setup_data = {}
 post_edit_data = {}
 
-_allowed_str = _shared_config("allowed_telegram_users", "ALLOWED_USERS")
-ALLOWED_USERS = [int(x) for x in _allowed_str.split(",") if x.strip()]
+def _parse_allowed(raw):
+    ids = []
+    for x in (raw or "").replace(";", ",").split(","):
+        x = x.strip()
+        if not x:
+            continue
+        try:
+            ids.append(int(x))
+        except ValueError:
+            # ignore a stray non-numeric token instead of crashing the bot
+            continue
+    return ids
+
+# read once at startup as the initial known-good list
+ALLOWED_USERS = _parse_allowed(_shared_config("allowed_telegram_users", "ALLOWED_USERS"))
+_allowed_cache = {"ids": ALLOWED_USERS, "ts": 0.0}
+
+
+def get_allowed_users():
+    """Live-read the allowlist from shared_config (Sources), cached ~30s.
+    On any error, keep the last known-good list so nobody is locked out."""
+    import time
+    now = time.time()
+    if now - _allowed_cache["ts"] < 30:
+        return _allowed_cache["ids"]
+    try:
+        ids = _parse_allowed(_shared_config("allowed_telegram_users", "ALLOWED_USERS"))
+        if ids:  # only replace when we actually got a non-empty list
+            _allowed_cache["ids"] = ids
+    except Exception:
+        pass
+    _allowed_cache["ts"] = now
+    return _allowed_cache["ids"]
 
 TEHRAN_OFFSET = timedelta(hours=3, minutes=30)
 
@@ -77,7 +108,8 @@ FARSI_DAYS = {0: 'دوشنبه', 1: 'سه‌شنبه', 2: 'چهارشنبه',
 
 
 def check_access(message):
-    if ALLOWED_USERS and message.chat.id not in ALLOWED_USERS:
+    allowed = get_allowed_users()
+    if allowed and message.chat.id not in allowed:
         bot.send_message(message.chat.id, "⛔ شما دسترسی به این ربات ندارید.")
         return False
     return True
