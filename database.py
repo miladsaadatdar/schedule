@@ -1,38 +1,34 @@
 import os
 import requests
-import json
-import threading
 import uuid
 from datetime import datetime
-from pathlib import Path
+
+from pgstore import load_state, save_state
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "https://vuxuphkjrotimldpvgay.supabase.co")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 
-# فایل محلی برای ذخیره پست‌ها
-DB_FILE = "posts_db.json"
+import threading
 DB_LOCK = threading.RLock()
 
+# Posts are stored in the shared Sources Postgres (not a local file), so they
+# survive redeploys. load raises on a real DB error instead of returning {},
+# so a transient hiccup can never make a save overwrite good data with an
+# empty set.
 def load_posts_from_file():
-    """بارگذاری پست‌ها از فایل محلی"""
+    """بارگذاری پست‌ها از دیتابیس Sources"""
     with DB_LOCK:
-        if not Path(DB_FILE).exists():
-            return {}
-        try:
-            with open(DB_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except:
-            return {}
+        data = load_state("posts_db", {})
+        return data if isinstance(data, dict) else {}
 
 def save_posts_to_file(data):
-    """ذخیره پست‌ها در فایل محلی"""
+    """ذخیره پست‌ها در دیتابیس Sources"""
     with DB_LOCK:
         try:
-            with open(DB_FILE, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            save_state("posts_db", data)
             return True
         except Exception as e:
-            print(f"[ERROR] خطا در ذخیره فایل: {e}")
+            print(f"[ERROR] خطا در ذخیره پست‌ها: {e}")
             return False
 
 def save_post(user_id, account, caption, schedule_time, account_id=None,
@@ -134,24 +130,32 @@ def get_user_posts(user_id, include_failures=False):
 
 def get_user_post(user_id, post_id):
     """Return one post belonging to the requested user, regardless of status."""
-    with DB_LOCK:
-        posts = load_posts_from_file()
-        for post in posts.get(str(user_id), []):
-            if str(post.get("id")) == str(post_id):
-                return post
+    try:
+        with DB_LOCK:
+            posts = load_posts_from_file()
+            for post in posts.get(str(user_id), []):
+                if str(post.get("id")) == str(post_id):
+                    return post
+            return None
+    except Exception as e:
+        print(f"[ERROR] خطا در خواندن پست: {e}")
         return None
 
 
 def get_uploading_story_posts():
     """Return in-progress story batches that can be resumed after a restart."""
-    with DB_LOCK:
-        posts = load_posts_from_file()
-        return [
-            (int(user_id), post)
-            for user_id, user_posts in posts.items()
-            for post in user_posts
-            if post.get("status") == "uploading" and post.get("post_type") == "story"
-        ]
+    try:
+        with DB_LOCK:
+            posts = load_posts_from_file()
+            return [
+                (int(user_id), post)
+                for user_id, user_posts in posts.items()
+                for post in user_posts
+                if post.get("status") == "uploading" and post.get("post_type") == "story"
+            ]
+    except Exception as e:
+        print(f"[ERROR] خطا در خواندن پست‌های در حال آپلود: {e}")
+        return []
 
 
 def update_post_fields(user_id, post_id, **fields):

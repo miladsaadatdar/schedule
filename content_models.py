@@ -1,11 +1,8 @@
-import json
-import os
-import tempfile
 import threading
-from pathlib import Path
+
+from pgstore import load_state, save_state
 
 
-CONTENT_MODELS_FILE = os.getenv("CONTENT_MODELS_FILE", "content_models.json")
 MAX_CONTENT_MODELS = 12
 MAX_CONTENT_MODEL_LENGTH = 50
 _models_lock = threading.RLock()
@@ -126,35 +123,17 @@ def _account_models(models, user_id, account_id):
 
 
 def _load_models():
-    path = Path(CONTENT_MODELS_FILE)
-    if not path.exists():
-        return {}
     try:
-        with path.open(encoding="utf-8") as file:
-            models = json.load(file)
-    except (OSError, json.JSONDecodeError) as error:
-        raise ContentModelError("فایل مدل‌های محتوا خوانده نشد.") from error
+        models = load_state("content_models", {})
+    except Exception as error:
+        raise ContentModelError("مدل‌های محتوا از دیتابیس خوانده نشد.") from error
     if not isinstance(models, dict):
-        raise ContentModelError("ساختار فایل مدل‌های محتوا معتبر نیست.")
+        raise ContentModelError("ساختار مدل‌های محتوا معتبر نیست.")
     return models
 
 
 def _write_models(models):
-    path = Path(CONTENT_MODELS_FILE)
-    temporary_path = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            delete=False,
-        ) as file:
-            temporary_path = Path(file.name)
-            json.dump(models, file, ensure_ascii=False, indent=2)
-            file.write("\n")
-        os.replace(temporary_path, path)
-    except OSError as error:
-        if temporary_path:
-            temporary_path.unlink(missing_ok=True)
+        save_state("content_models", models)
+    except Exception as error:
         raise ContentModelError("ذخیرهٔ مدل‌های محتوا انجام نشد.") from error

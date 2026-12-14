@@ -1,12 +1,9 @@
-import json
 import os
-import tempfile
-from pathlib import Path
 
 import requests
 
+from pgstore import load_state, save_state
 
-TEMPLATES_FILE = os.getenv("CAPTION_TEMPLATES_FILE", "caption_templates.json")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 
@@ -20,16 +17,12 @@ def _template_key(key_index, account_id):
 
 
 def _load_templates():
-    path = Path(TEMPLATES_FILE)
-    if not path.exists():
-        return {}
     try:
-        with path.open(encoding="utf-8") as file:
-            data = json.load(file)
-    except (OSError, json.JSONDecodeError) as error:
-        raise CaptionWriterError("فایل الگوهای کپشن خوانده نشد.") from error
+        data = load_state("caption_templates", {})
+    except Exception as error:
+        raise CaptionWriterError("الگوهای کپشن از دیتابیس خوانده نشد.") from error
     if not isinstance(data, dict):
-        raise CaptionWriterError("ساختار فایل الگوهای کپشن معتبر نیست.")
+        raise CaptionWriterError("ساختار الگوهای کپشن معتبر نیست.")
     return data
 
 
@@ -64,23 +57,9 @@ def delete_caption_template(user_id, account_id, key_index):
 
 
 def _write_templates(templates):
-    path = Path(TEMPLATES_FILE)
-    temporary_path = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            delete=False,
-        ) as file:
-            temporary_path = Path(file.name)
-            json.dump(templates, file, ensure_ascii=False, indent=2)
-            file.write("\n")
-        os.replace(temporary_path, path)
-    except OSError as error:
-        if temporary_path:
-            temporary_path.unlink(missing_ok=True)
+        save_state("caption_templates", templates)
+    except Exception as error:
         raise CaptionWriterError("ذخیره الگوی کپشن انجام نشد.") from error
 
 

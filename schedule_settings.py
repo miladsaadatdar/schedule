@@ -1,13 +1,8 @@
-import json
-import os
-import tempfile
 import threading
-from pathlib import Path
+
+from pgstore import load_state, save_state
 
 
-SCHEDULE_SETTINGS_FILE = os.getenv(
-    "SCHEDULE_SETTINGS_FILE", "schedule_settings.json"
-)
 DEFAULT_WEEKDAYS = (5, 0, 2)
 DEFAULT_HOURS = (12, 19)
 _settings_lock = threading.RLock()
@@ -81,35 +76,17 @@ def _valid_values(values, allowed):
 
 
 def _load_settings():
-    path = Path(SCHEDULE_SETTINGS_FILE)
-    if not path.exists():
-        return {}
     try:
-        with path.open(encoding="utf-8") as file:
-            settings = json.load(file)
-    except (OSError, json.JSONDecodeError) as error:
-        raise ScheduleSettingsError("فایل تنظیمات زمان‌بندی خوانده نشد.") from error
+        settings = load_state("schedule_settings", {})
+    except Exception as error:
+        raise ScheduleSettingsError("تنظیمات زمان‌بندی از دیتابیس خوانده نشد.") from error
     if not isinstance(settings, dict):
-        raise ScheduleSettingsError("ساختار فایل تنظیمات زمان‌بندی معتبر نیست.")
+        raise ScheduleSettingsError("ساختار تنظیمات زمان‌بندی معتبر نیست.")
     return settings
 
 
 def _write_settings(settings):
-    path = Path(SCHEDULE_SETTINGS_FILE)
-    temporary_path = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            delete=False,
-        ) as file:
-            temporary_path = Path(file.name)
-            json.dump(settings, file, ensure_ascii=False, indent=2)
-            file.write("\n")
-        os.replace(temporary_path, path)
-    except OSError as error:
-        if temporary_path:
-            temporary_path.unlink(missing_ok=True)
+        save_state("schedule_settings", settings)
+    except Exception as error:
         raise ScheduleSettingsError("ذخیره تنظیمات زمان‌بندی انجام نشد.") from error
