@@ -880,6 +880,11 @@ def cb_account(call):
         user_data[user_id]['account_id'] = acc_id
         user_data[user_id]['account_key_index'] = key_index
         user_data[user_id]['zernio_api_key'] = api_key
+        try:
+            from zernio import get_timezone_for_account
+            user_data[user_id]['account_timezone'] = get_timezone_for_account(acc_id)
+        except Exception:
+            user_data[user_id]['account_timezone'] = None
         acc_name = acc_id
         if call.message.reply_markup:
             for row in call.message.reply_markup.keyboard:
@@ -1663,6 +1668,44 @@ def cb_time(call):
         bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
 
 
+# UTC offsets (hours) for the client cities in use — all DST-free, so a fixed
+# offset is exact. Add more here as needed, or just write a numeric offset
+# like "+4" in the page's profile `timezone` field.
+_TZ_OFFSETS = {
+    "tehran": 3.5, "iran": 3.5, "asia/tehran": 3.5,
+    "dubai": 4, "uae": 4, "abudhabi": 4, "asia/dubai": 4,
+    "yerevan": 4, "armenia": 4, "asia/yerevan": 4,
+    "istanbul": 3, "turkey": 3, "europe/istanbul": 3,
+    "doha": 3, "qatar": 3, "riyadh": 3, "saudi": 3,
+}
+_TEHRAN_OFFSET_HOURS = 3.5
+
+
+def _resolve_account_tz(raw):
+    """Return (offset_hours, label) for a profile timezone string, or (None, None).
+    Accepts a city/zone name from the table above, or a numeric UTC offset
+    such as '4', '+4', '+04:00', '3.5'."""
+    if not raw:
+        return None, None
+    key = str(raw).strip()
+    low = key.lower()
+    if low in _TZ_OFFSETS:
+        label = key.split("/")[-1].strip().title()
+        return _TZ_OFFSETS[low], label
+    text = low.replace("utc", "").replace("gmt", "").strip()
+    try:
+        if ":" in text:
+            sign = -1 if text.startswith("-") else 1
+            hh, mm = text.lstrip("+-").split(":", 1)
+            offset = sign * (int(hh) + int(mm) / 60)
+        else:
+            offset = float(text)
+    except (ValueError, AttributeError):
+        return None, None
+    label = f"UTC{'+' if offset >= 0 else '-'}{abs(offset):g}"
+    return offset, label
+
+
 def show_confirm(user_id):
     data = user_data[user_id]
     file_count = len(data.get('files', []))
@@ -1675,6 +1718,20 @@ def show_confirm(user_id):
     if data.get('caption'):
         lines.append(f"📝 {data['caption'][:100]}")
     lines.append(f"📅 {schedule_display} 🕒 به وقت تهران")
+    # Display-only reminder of the equivalent time in the client's city.
+    offset, label = _resolve_account_tz(data.get('account_timezone'))
+    schedule_iso = data.get('schedule_iso') or ''
+    if offset is not None and schedule_iso and not data.get('schedule_publish_now'):
+        try:
+            tehran_dt = datetime.fromisoformat(schedule_iso)
+            local_dt = tehran_dt + timedelta(hours=offset - _TEHRAN_OFFSET_HOURS)
+            if local_dt != tehran_dt:
+                when = local_dt.strftime('%H:%M')
+                if local_dt.date() != tehran_dt.date():
+                    when = local_dt.strftime('%H:%M (%m/%d)')
+                lines.append(f"      ↳ معادلِ {label}: {when}")
+        except ValueError:
+            pass
     lines.append(f"📱 {data.get('account_name', '?')}")
     lines.append(f"🎬 {post_type_label} — {media_label}")
     if data.get("content_model"):

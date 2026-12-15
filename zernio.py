@@ -218,7 +218,7 @@ def _profile_accounts_from_db():
         print(f"[accounts] profiles read failed: {e}")
         return accounts, key_map
 
-    def _add(acc_id, api_key, name, idx):
+    def _add(acc_id, api_key, name, idx, tz=None):
         accounts.append({
             "_id": acc_id,
             "id": acc_id,
@@ -227,6 +227,7 @@ def _profile_accounts_from_db():
             "platform": "instagram",
             "_zernio_key_index": idx,
             "_zernio_api_key": api_key,
+            "timezone": tz,
         })
         key_map[acc_id] = api_key
 
@@ -244,16 +245,34 @@ def _profile_accounts_from_db():
         if not api_key:
             continue  # the key is what's required
         name = str(data.get("display_name") or row["account"] or "").strip()
+        tz = str(data.get("timezone") or "").strip() or None
         acc_id = str(data.get("zernio_account_id") or data.get("zerno_account_id") or "").strip()
         if acc_id:
-            _add(acc_id, api_key, name or acc_id, idx)
+            _add(acc_id, api_key, name or acc_id, idx, tz)
         else:
             # Derive the account id(s) live from the key.
             live = _fetch_live_accounts(api_key)
             for live_acc in live:
                 label = name if (name and len(live) == 1) else (live_acc["username"] or name or live_acc["id"])
-                _add(live_acc["id"], api_key, label, idx)
+                _add(live_acc["id"], api_key, label, idx, tz)
     return accounts, key_map
+
+
+def get_timezone_for_account(account_id):
+    """Return the raw `timezone` string stored in this page's profile (e.g.
+    'Dubai' or '+4'), or None. Used only to show the client's local-time
+    equivalent in the confirmation — it does not change scheduling."""
+    if not account_id:
+        return None
+    try:
+        accounts, _ = _profile_accounts_from_db()
+    except Exception:
+        return None
+    target = str(account_id).strip()
+    for acc in accounts:
+        if str(acc.get("_id")).strip() == target:
+            return acc.get("timezone")
+    return None
 
 
 def get_zernio_accounts():
