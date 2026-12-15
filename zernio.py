@@ -109,14 +109,17 @@ def _shared_config(db_key, env_key):
     return env_val
 
 
+# TELEGRAM_TOKEN stays env-only (the bot's own identity, per service).
+# Everything else is read from shared_config (Sources) first so it is managed
+# centrally and env duplicates can be removed.
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY")
-R2_ACCOUNT_ID = os.getenv("R2_ACCOUNT_ID")
-R2_BUCKET = os.getenv("R2_BUCKET")
-R2_ACCESS_KEY_ID = os.getenv("R2_ACCESS_KEY_ID")
-R2_SECRET_ACCESS_KEY = os.getenv("R2_SECRET_ACCESS_KEY")
-R2_PUBLIC_URL = os.getenv("R2_PUBLIC_URL")
+SUPABASE_URL = _shared_config("supabase_url", "SUPABASE_URL")
+SUPABASE_KEY = _shared_config("supabase_key", "SUPABASE_KEY")
+R2_ACCOUNT_ID = _shared_config("r2_account_id", "R2_ACCOUNT_ID")
+R2_BUCKET = _shared_config("r2_bucket", "R2_BUCKET")
+R2_ACCESS_KEY_ID = _shared_config("r2_access_key_id", "R2_ACCESS_KEY_ID")
+R2_SECRET_ACCESS_KEY = _shared_config("r2_secret_access_key", "R2_SECRET_ACCESS_KEY")
+R2_PUBLIC_URL = _shared_config("r2_public_url", "R2_PUBLIC_URL")
 
 TELEGRAM_API_ID = _shared_config("telegram_api_id", "TELEGRAM_API_ID")
 TELEGRAM_API_HASH = _shared_config("telegram_api_hash", "TELEGRAM_API_HASH")

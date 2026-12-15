@@ -5,8 +5,9 @@ from datetime import datetime
 
 from pgstore import load_state, save_state
 
-SUPABASE_URL = os.getenv("SUPABASE_URL", "https://vuxuphkjrotimldpvgay.supabase.co")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+from zernio import _shared_config
+SUPABASE_URL = _shared_config("supabase_url", "SUPABASE_URL") or "https://vuxuphkjrotimldpvgay.supabase.co"
+SUPABASE_KEY = _shared_config("supabase_key", "SUPABASE_KEY")
 
 import threading
 DB_LOCK = threading.RLock()

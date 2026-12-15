@@ -4,8 +4,9 @@ import requests
 
 from pgstore import load_state, save_state
 
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+from zernio import _shared_config
+OPENAI_API_KEY = _shared_config("openai_api_key", "OPENAI_API_KEY")
+OPENAI_MODEL = _shared_config("openai_model", "OPENAI_MODEL") or "gpt-4o-mini"
 
 
 class CaptionWriterError(Exception):
