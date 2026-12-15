@@ -1674,7 +1674,7 @@ def show_confirm(user_id):
     lines = ["✅ خلاصه:\n"]
     if data.get('caption'):
         lines.append(f"📝 {data['caption'][:100]}")
-    lines.append(f"📅 {schedule_display}")
+    lines.append(f"📅 {schedule_display} 🕒 به وقت تهران")
     lines.append(f"📱 {data.get('account_name', '?')}")
     lines.append(f"🎬 {post_type_label} — {media_label}")
     if data.get("content_model"):
