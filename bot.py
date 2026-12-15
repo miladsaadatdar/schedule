@@ -375,8 +375,7 @@ def collect_media(message):
                 'mime_type': mime_type,
                 'file_name': file_name,
                 'message_id': message.message_id,
-                'caption': (getattr(message, "caption", None) or "").strip()
-                if media_type == "video" else "",
+                'caption': (getattr(message, "caption", None) or "").strip(),
             })
             _cancel_media_feedback_locked(user_id)
             token = object()
@@ -1096,11 +1095,12 @@ def step_caption_topic(message):
 
 
 def _get_video_caption_topic(files):
+    # Use the caption sent alongside ANY file (photo, video, document) as the
+    # topic for caption generation, so a one-line description with the file is
+    # picked up automatically instead of asking for the topic again.
     topics = []
     seen = set()
     for item in sorted(files, key=lambda media: media.get("message_id", 0)):
-        if item.get("type") != "video":
-            continue
         topic = (item.get("caption") or "").strip()
         if topic and topic not in seen:
             topics.append(topic)
