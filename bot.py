@@ -123,6 +123,7 @@ def main_menu():
     markup.add(types.InlineKeyboardButton("✍️ نمونه کپشن هر پیج", callback_data="menu_caption_templates"))
     markup.add(types.InlineKeyboardButton("⚙️ روزها و ساعت‌های انتشار", callback_data="menu_schedule_settings"))
     markup.add(types.InlineKeyboardButton("🎬 مدل‌های محتوای پیج‌ها", callback_data="menu_content_models"))
+    markup.add(types.InlineKeyboardButton("🗓 برنامهٔ هفته", callback_data="menu_weekplan"))
     markup.add(
         types.InlineKeyboardButton("📅 لیست پست‌ها", callback_data="menu_list"),
         types.InlineKeyboardButton("🗑 لغو پست", callback_data="menu_cancel")
@@ -232,7 +233,7 @@ def cmd_cancel_flow(message):
 @bot.callback_query_handler(func=lambda c: c.data in (
     'menu_schedule', 'menu_feed', 'menu_story', 'menu_list', 'menu_cancel',
     'menu_caption_templates', 'menu_schedule_settings', 'menu_content_models',
-    'menu_home'
+    'menu_home', 'menu_weekplan'
 ))
 def cb_menu(call):
     user_id = call.message.chat.id
@@ -243,6 +244,9 @@ def cb_menu(call):
         elif call.data == 'menu_list':
             bot.delete_message(user_id, call.message.message_id)
             cmd_list(call.message)
+        elif call.data == 'menu_weekplan':
+            bot.delete_message(user_id, call.message.message_id)
+            show_week_plan(user_id)
         elif call.data == 'menu_caption_templates':
             bot.delete_message(user_id, call.message.message_id)
             show_template_account_picker(user_id)
@@ -2367,6 +2371,118 @@ def cmd_list(message):
                 callback_data=f"retryfailed_{post['id']}",
             ))
         bot.send_message(message.chat.id, text, reply_markup=markup)
+
+
+_FA_WEEKDAYS = {0: "دوشنبه", 1: "سه‌شنبه", 2: "چهارشنبه", 3: "پنجشنبه", 4: "جمعه", 5: "شنبه", 6: "یکشنبه"}
+_TYPE_LABELS_PLAN = {"reel": "ریلز", "trial": "ترایال", "feed": "پست", "story": "استوری"}
+
+
+def _account_tz_map():
+    try:
+        from zernio import get_zernio_accounts
+        return {str(a.get("_id")): a.get("timezone") for a in get_zernio_accounts()}
+    except Exception:
+        return {}
+
+
+def _client_equiv_suffix(schedule_iso, tz_raw):
+    offset, label = _resolve_account_tz(tz_raw)
+    if offset is None or not schedule_iso:
+        return ""
+    try:
+        tehran_dt = datetime.fromisoformat(schedule_iso)
+    except ValueError:
+        return ""
+    local_dt = tehran_dt + timedelta(hours=offset - _TEHRAN_OFFSET_HOURS)
+    if local_dt == tehran_dt:
+        return ""
+    when = local_dt.strftime('%H:%M') if local_dt.date() == tehran_dt.date() else local_dt.strftime('%H:%M (%d/%m)')
+    return f" ({label} {when})"
+
+
+@bot.message_handler(commands=['plan'])
+def cmd_week_plan(message):
+    if not check_access(message):
+        return
+    show_week_plan(message.chat.id)
+
+
+def show_week_plan(user_id):
+    posts = get_user_posts(user_id)  # pending + uploading
+    now = tehran_now().replace(tzinfo=None)
+    cutoff = now + timedelta(days=7)
+
+    upcoming = []
+    for post in posts:
+        iso = post.get("schedule_iso")
+        if not iso:
+            continue
+        try:
+            dt = datetime.fromisoformat(iso)
+        except ValueError:
+            continue
+        if dt >= now:
+            upcoming.append((dt, post))
+    upcoming.sort(key=lambda item: item[0])
+
+    within = [(dt, p) for dt, p in upcoming if dt <= cutoff]
+    beyond = [(dt, p) for dt, p in upcoming if dt > cutoff]
+
+    if not within and not beyond:
+        bot.send_message(user_id, "🗓 هیچ پست یا استوریِ زمان‌بندی‌شده‌ای برای آینده نیست.")
+        return
+
+    tzmap = _account_tz_map()
+    n_story = sum(1 for _, p in within if p.get("post_type") == "story")
+    n_post = len(within) - n_story
+
+    out = ["🗓 برنامهٔ ۷ روز آینده", f"مجموع: {n_post} پست/ریلز/ترایال و {n_story} استوری"]
+    cur_date = None
+    for dt, post in within:
+        day = dt.date()
+        if day != cur_date:
+            cur_date = day
+            out.append(f"\n📆 {_FA_WEEKDAYS[day.weekday()]} {day.strftime('%d/%m')}")
+        label = _TYPE_LABELS_PLAN.get(post.get("post_type"), "پست")
+        n_files = len(post.get("media_files") or [])
+        if n_files > 1 and post.get("post_type") in (None, "feed"):
+            label = f"پست اسلایدی ({n_files} فایل)"
+        equiv = _client_equiv_suffix(post.get("schedule_iso"), tzmap.get(str(post.get("account_id"))))
+        model = f" · {post['content_model']}" if post.get("content_model") else ""
+        out.append(f"🕒 {dt.strftime('%H:%M')}{equiv} — {post.get('account', '?')} — {label}{model}")
+        caption = (post.get("caption") or "").strip().replace("\n", " ")
+        if caption:
+            out.append(f"   📝 {caption[:60] + '…' if len(caption) > 60 else caption}")
+
+    if beyond:
+        out.append(f"\n➕ {len(beyond)} مورد دیگر بعد از این هفته هم زمان‌بندی شده.")
+
+    bot.send_message(user_id, "\n".join(out))
+
+    # Bonus: attach a preview of each post's media (first file). Skip if too many.
+    if len(within) > 20:
+        bot.send_message(user_id, "ℹ️ به‌خاطر تعداد زیاد، محتوا ضمیمه نشد.")
+        return
+    for dt, post in within:
+        files = post.get("media_files") or []
+        if not files:
+            continue
+        first = files[0]
+        fid = first.get("file_id")
+        if not fid:
+            continue
+        cap = f"{post.get('account', '?')} — {_FA_WEEKDAYS[dt.weekday()]} {dt.strftime('%d/%m')} ساعت {dt.strftime('%H:%M')}"
+        if len(files) > 1:
+            cap += f" — اسلایدی ({len(files)} فایل)"
+        try:
+            if first.get("type") == "video":
+                bot.send_video(user_id, fid, caption=cap)
+            elif first.get("type") == "document":
+                bot.send_document(user_id, fid, caption=cap)
+            else:
+                bot.send_photo(user_id, fid, caption=cap)
+        except Exception as e:
+            print(f"[week-plan] media send failed for post {post.get('id')}: {e}")
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("retryfailed_"))
