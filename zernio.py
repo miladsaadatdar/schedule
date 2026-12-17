@@ -218,7 +218,7 @@ def _profile_accounts_from_db():
         print(f"[accounts] profiles read failed: {e}")
         return accounts, key_map
 
-    def _add(acc_id, api_key, name, idx, tz=None):
+    def _add(acc_id, api_key, name, idx, tz=None, sig=None):
         accounts.append({
             "_id": acc_id,
             "id": acc_id,
@@ -228,6 +228,7 @@ def _profile_accounts_from_db():
             "_zernio_key_index": idx,
             "_zernio_api_key": api_key,
             "timezone": tz,
+            "signature": sig,
         })
         key_map[acc_id] = api_key
 
@@ -246,15 +247,16 @@ def _profile_accounts_from_db():
             continue  # the key is what's required
         name = str(data.get("display_name") or row["account"] or "").strip()
         tz = str(data.get("timezone") or "").strip() or None
+        sig = str(data.get("caption_signature") or "").strip() or None
         acc_id = str(data.get("zernio_account_id") or data.get("zerno_account_id") or "").strip()
         if acc_id:
-            _add(acc_id, api_key, name or acc_id, idx, tz)
+            _add(acc_id, api_key, name or acc_id, idx, tz, sig)
         else:
             # Derive the account id(s) live from the key.
             live = _fetch_live_accounts(api_key)
             for live_acc in live:
                 label = name if (name and len(live) == 1) else (live_acc["username"] or name or live_acc["id"])
-                _add(live_acc["id"], api_key, label, idx, tz)
+                _add(live_acc["id"], api_key, label, idx, tz, sig)
     return accounts, key_map
 
 
@@ -273,6 +275,37 @@ def get_timezone_for_account(account_id):
         if str(acc.get("_id")).strip() == target:
             return acc.get("timezone")
     return None
+
+
+def get_signature_for_account(account_id):
+    """Return the page's caption_signature (name/contact block) exactly as the
+    user wrote it, to append verbatim after an AI-generated caption. '' if none."""
+    if not account_id:
+        return ""
+    try:
+        accounts, _ = _profile_accounts_from_db()
+    except Exception:
+        return ""
+    target = str(account_id).strip()
+    for acc in accounts:
+        if str(acc.get("_id")).strip() == target:
+            return acc.get("signature") or ""
+    return ""
+
+
+def get_display_name_for_account(account_id):
+    """Clean display name for a page (no زرنیو/platform clutter)."""
+    if not account_id:
+        return ""
+    try:
+        accounts, _ = _profile_accounts_from_db()
+    except Exception:
+        return ""
+    target = str(account_id).strip()
+    for acc in accounts:
+        if str(acc.get("_id")).strip() == target:
+            return acc.get("name") or ""
+    return ""
 
 
 def get_zernio_accounts():

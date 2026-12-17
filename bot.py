@@ -493,7 +493,8 @@ def show_cover_or_account(user_id):
     has_video = any(f['type'] == 'video' for f in files)
     post_type = user_data[user_id].get('post_type', 'feed')
 
-    if has_video and post_type != 'story':
+    # Trials have no cover at all, and stories don't use one either.
+    if has_video and post_type not in ('story', 'trial'):
         msg = bot.send_message(
             user_id,
             "📸 عکس کاور (thumbnail) اختیاری است؛ عکس بفرست یا /skip یا /done بزن:"
@@ -537,14 +538,10 @@ def show_account_picker(user_id):
     markup = types.InlineKeyboardMarkup()
     for acc in accounts:
         name = acc.get("name") or acc.get("username") or acc.get("_id", "?")
-        platform = acc.get("platform", "")
         acc_id = acc.get("_id", "")
         key_index = acc.get("_zernio_key_index", 0)
-        label = f"📱 {name} (زرنیو {key_index + 1})"
-        if platform:
-            label += f" ({platform})"
         markup.add(types.InlineKeyboardButton(
-            label, callback_data=f"acc_{key_index}_{acc_id}"
+            f"📱 {name}", callback_data=f"acc_{key_index}_{acc_id}"
         ))
 
     bot.send_message(user_id, "کدوم پیج؟", reply_markup=markup)
@@ -559,14 +556,10 @@ def show_template_account_picker(user_id):
     markup = types.InlineKeyboardMarkup()
     for acc in accounts:
         name = acc.get("name") or acc.get("username") or acc.get("_id", "?")
-        platform = acc.get("platform", "")
         acc_id = acc.get("_id", "")
         key_index = acc.get("_zernio_key_index", 0)
-        label = f"📱 {name} (زرنیو {key_index + 1})"
-        if platform:
-            label += f" ({platform})"
         markup.add(types.InlineKeyboardButton(
-            label, callback_data=f"templateacc_{key_index}_{acc_id}"
+            f"📱 {name}", callback_data=f"templateacc_{key_index}_{acc_id}"
         ))
     bot.send_message(user_id, "نمونهٔ کپشن کدام پیج را می‌خواهی مدیریت کنی؟", reply_markup=markup)
 
@@ -889,12 +882,12 @@ def cb_account(call):
             user_data[user_id]['account_timezone'] = get_timezone_for_account(acc_id)
         except Exception:
             user_data[user_id]['account_timezone'] = None
-        acc_name = acc_id
-        if call.message.reply_markup:
-            for row in call.message.reply_markup.keyboard:
-                for btn in row:
-                    if btn.callback_data == call.data:
-                        acc_name = btn.text
+        # Clean page name (no زرنیو/platform clutter, no emoji prefix).
+        try:
+            from zernio import get_display_name_for_account
+            acc_name = get_display_name_for_account(acc_id) or acc_id
+        except Exception:
+            acc_name = acc_id
         user_data[user_id]['account_name'] = acc_name
         bot.delete_message(user_id, call.message.message_id)
         if user_data[user_id].get('post_type') == 'story':
@@ -1117,6 +1110,31 @@ def _get_video_caption_topic(files):
     return "\n".join(topics)
 
 
+def _account_signature(account_id):
+    try:
+        from zernio import get_signature_for_account
+        return (get_signature_for_account(account_id) or "").strip()
+    except Exception:
+        return ""
+
+
+def _with_signature(account_id, body):
+    """Append the page's saved signature (name/contact) verbatim after the AI
+    body, so contact details are always exact and never fabricated."""
+    sig = _account_signature(account_id)
+    body = (body or "").rstrip()
+    if sig and sig not in body:
+        return f"{body}\n\n{sig}"
+    return body
+
+
+def _strip_signature(account_id, text):
+    sig = _account_signature(account_id)
+    if sig and text:
+        return text.replace(sig, "").rstrip()
+    return text
+
+
 def _generate_caption_from_topic(user_id, topic):
     unavailable = False
     with user_data_lock:
@@ -1138,7 +1156,7 @@ def _generate_caption_from_topic(user_id, topic):
         return
     try:
         template = get_caption_template(user_id, account_id, key_index)
-        caption = generate_caption(topic, template)
+        caption = _with_signature(account_id, generate_caption(topic, template))
     except CaptionWriterError as error:
         with user_data_lock:
             active = (
@@ -1278,12 +1296,12 @@ def step_caption_revision(message):
         return
     try:
         template = get_caption_template(user_id, account_id, key_index)
-        caption = generate_caption(
+        caption = _with_signature(account_id, generate_caption(
             topic,
             template,
-            previous_caption=previous_caption,
+            previous_caption=_strip_signature(account_id, previous_caption),
             revision_instructions=instructions,
-        )
+        ))
     except CaptionWriterError as error:
         with user_data_lock:
             still_refining = (
