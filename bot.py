@@ -1449,6 +1449,29 @@ def cb_caption_result(call):
     if failure:
         bot.answer_callback_query(call.id, failure, show_alert=True)
         return
+    # Manual edit: keep the suggestion visible so the user can copy and tweak it.
+    if call.data == "caption_edit_generated":
+        try:
+            bot.edit_message_reply_markup(user_id, call.message.message_id, reply_markup=None)
+        except Exception:
+            pass
+        current = (data.get("caption") or "").strip()
+        if current:
+            bot.send_message(user_id, current)  # clean, easy to copy
+        back_kb = types.InlineKeyboardMarkup()
+        back_kb.add(types.InlineKeyboardButton(
+            "↩️ بازگشت به پیشنهاد", callback_data="caption_back_preview"
+        ))
+        message = bot.send_message(
+            user_id,
+            "☝️ متنِ بالا را کپی کن، هرجا خواستی تغییر بده و نسخهٔ نهایی را بفرست.\n"
+            "(یا با دکمهٔ زیر به پیشنهاد و گزینه‌ها برگرد.)",
+            reply_markup=back_kb,
+        )
+        bot.register_next_step_handler(message, step_caption)
+        bot.answer_callback_query(call.id)
+        return
+
     bot.delete_message(user_id, call.message.message_id)
     if call.data == "caption_accept":
         show_publish_picker(user_id)
@@ -1459,9 +1482,6 @@ def cb_caption_result(call):
             "یا لحن را کمی عوض کن. کپشن فعلی حفظ می‌شود و بر اساس توضیحت اصلاحش می‌کنم.",
         )
         bot.register_next_step_handler(message, step_caption_revision)
-    elif call.data == "caption_edit_generated":
-        message = bot.send_message(user_id, "کپشن دلخواهت را بفرست:")
-        bot.register_next_step_handler(message, step_caption)
     else:
         with user_data_lock:
             topic = data.get("caption_topic") or _get_video_caption_topic(
@@ -1472,6 +1492,29 @@ def cb_caption_result(call):
         else:
             _ask_caption_topic(user_id)
     bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "caption_back_preview")
+def cb_caption_back_preview(call):
+    user_id = call.message.chat.id
+    with user_data_lock:
+        data = user_data.get(user_id)
+        caption = data.get("caption") if data else None
+        if data and not data.get("caption_approved"):
+            data["caption_stage"] = "preview"
+    try:
+        bot.clear_step_handler_by_chat_id(user_id)  # cancel the pending text edit
+    except Exception:
+        pass
+    try:
+        bot.delete_message(user_id, call.message.message_id)
+    except Exception:
+        pass
+    bot.answer_callback_query(call.id)
+    if caption:
+        _show_caption_preview(user_id, caption)
+    else:
+        bot.send_message(user_id, "پیشنهادی برای بازگشت نیست.")
 
 
 def step_caption_revision(message):
