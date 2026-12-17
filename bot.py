@@ -262,7 +262,8 @@ def cb_menu(call):
             show_content_model_account_picker(user_id)
         elif call.data == 'menu_home':
             bot.delete_message(user_id, call.message.message_id)
-            content_model_setup_data.pop(user_id, None)
+            # Home = clean reset: drop any in-progress flow and pending text step.
+            clear_user_flow(user_id)
             bot.send_message(user_id, "منوی اصلی:", reply_markup=main_menu())
         elif call.data == 'menu_cancel':
             bot.delete_message(user_id, call.message.message_id)
@@ -400,6 +401,36 @@ def collect_media(message):
         )
 
 
+def _report_error(user_id, step_label, exc, hint=None):
+    """Send a clear, human-readable error instead of a generic one.
+
+    Milad has no direct Zernio access, so the message must say plainly WHAT
+    broke and WHETHER it's a network/Zernio problem or an internal bot bug.
+    """
+    name = type(exc).__name__
+    print(f"[ERROR] {step_label}: {name}: {exc}")
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+        detail = (
+            "ارتباط با سرور (زرنیو/شبکه) برقرار نشد یا زمان‌بر شد. "
+            "این مشکل از سمتِ اتصال است، نه از کارِ تو — چند لحظه بعد دوباره امتحان کن."
+        )
+    elif isinstance(exc, requests.HTTPError):
+        detail = f"سرور زرنیو پاسخِ خطا داد: {exc}"
+    elif isinstance(exc, KeyError):
+        detail = "اطلاعاتِ این مرحله ناقص بود (احتمالاً فرایند از اول باید شروع شود)."
+    else:
+        detail = f"یک خطای داخلیِ ربات رخ داد ({name})."
+    text = f"❌ مشکل در مرحلهٔ «{step_label}».\n{detail}"
+    if hint:
+        text += f"\n{hint}"
+    try:
+        bot.send_message(user_id, text, reply_markup=types.InlineKeyboardMarkup().add(
+            *_nav_row()
+        ))
+    except Exception:
+        pass
+
+
 def _nav_row(back_cb=None):
     """A row with an optional ◀️ back button and a 🏠 home button."""
     row = []
@@ -409,11 +440,30 @@ def _nav_row(back_cb=None):
     return row
 
 
-@bot.callback_query_handler(func=lambda c: c.data in ("nav_type", "nav_account"))
+def _nav_markup(back_cb=None):
+    """Inline keyboard with just the back/home row — for text-entry prompts so
+    the user always has ◀️/🏠 within reach, at every step."""
+    return types.InlineKeyboardMarkup().add(*_nav_row(back_cb))
+
+
+def _prompt_with_nav(user_id, text, back_cb=None):
+    """Send a prompt that carries ◀️ back + 🏠 home, and return the message so
+    the caller can register_next_step_handler on it."""
+    return bot.send_message(user_id, text, reply_markup=_nav_markup(back_cb))
+
+
+@bot.callback_query_handler(func=lambda c: c.data in (
+    "nav_type", "nav_account", "nav_model", "nav_caption", "nav_day"
+))
 def cb_nav_back(call):
     user_id = call.message.chat.id
     try:
         bot.delete_message(user_id, call.message.message_id)
+    except Exception:
+        pass
+    # A tap on a back button means the user left any pending text-entry step.
+    try:
+        bot.clear_step_handler_by_chat_id(user_id)
     except Exception:
         pass
     bot.answer_callback_query(call.id)
@@ -421,6 +471,12 @@ def cb_nav_back(call):
         ask_content_type(user_id)
     elif call.data == "nav_account":
         show_account_picker(user_id)
+    elif call.data == "nav_model":
+        show_content_model_picker(user_id)
+    elif call.data == "nav_caption":
+        show_caption_mode_picker(user_id)
+    elif call.data == "nav_day":
+        show_publish_picker(user_id)
 
 
 def ask_content_type(user_id):
@@ -500,8 +556,7 @@ def cb_video_type(call):
         bot.answer_callback_query(call.id)
         continue_after_type(user_id)
     except Exception as e:
-        print(f"[ERROR] cb_video_type: {e}")
-        bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
+        _report_error(call.message.chat.id, "انتخاب نوع محتوا", e)
 
 
 def continue_after_type(user_id):
@@ -523,9 +578,10 @@ def show_cover_or_account(user_id):
 
     # Trials have no cover at all, and stories don't use one either.
     if has_video and post_type not in ('story', 'trial'):
-        msg = bot.send_message(
+        msg = _prompt_with_nav(
             user_id,
-            "📸 عکس کاور (thumbnail) اختیاری است؛ عکس بفرست یا /skip یا /done بزن:"
+            "📸 عکس کاور (thumbnail) اختیاری است؛ عکس بفرست یا /skip یا /done بزن:",
+            "nav_type",
         )
         bot.register_next_step_handler(msg, step_cover)
     else:
@@ -550,7 +606,7 @@ def step_cover(message):
             # Cover sent as a file/document (uncompressed) — accept it too.
             data['cover_file_id'] = message.document.file_id
         else:
-            msg = bot.send_message(user_id, "عکس بفرست (به‌صورت عکس یا فایلِ تصویری) یا /skip یا /done بزن:")
+            msg = _prompt_with_nav(user_id, "عکس بفرست (به‌صورت عکس یا فایلِ تصویری) یا /skip یا /done بزن:", "nav_type")
             bot.register_next_step_handler(msg, step_cover)
             return
 
@@ -1001,6 +1057,121 @@ def step_content_model_name(message):
         bot.register_next_step_handler(prompt, step_content_model_name)
 
 
+def _preupload_sig(api_key, files, cover_file_id):
+    # Order-independent: publish re-sorts files by message_id, so match on the
+    # sorted set of file_ids, not their current order.
+    ids = tuple(sorted(f.get("file_id") for f in (files or [])))
+    return (api_key, ids, cover_file_id)
+
+
+def _preupload_worker(user_id, state):
+    """Upload the media (and cover) to storage in the background, so by the time
+    the user confirms, the slow part (download from Telegram + upload) is done.
+    Writes results into `state`, which stays referenced from user_data as long
+    as the user hasn't changed account/files."""
+    def _still_current():
+        return (user_data.get(user_id) or {}).get("preupload") is state
+
+    try:
+        media_items = []
+        for index, item in enumerate(state["files"], start=1):
+            if not _still_current():
+                return
+            url, error = upload_media(
+                bot,
+                item["file_id"],
+                item.get("type", "image"),
+                mime_type=item.get("mime_type"),
+                file_name=item.get("file_name"),
+                api_key=state["api_key"],
+            )
+            if not url:
+                state["status"] = "failed"
+                state["error"] = f"آپلود فایل {index}: {error}"
+                return
+            media_items.append({"type": item.get("type", "image"), "url": url})
+        cover_url = None
+        if state.get("cover_file_id") and _still_current():
+            url, error = upload_media(
+                bot, state["cover_file_id"], "image", api_key=state["api_key"],
+            )
+            if not url:
+                # A cover failure is not fatal; publishing can still retry it.
+                state["cover_error"] = error
+            else:
+                cover_url = url
+        state["media_items"] = media_items
+        state["cover_url"] = cover_url
+        state["status"] = "done"
+    except Exception as e:
+        print(f"[preupload] worker failed: {type(e).__name__}")
+        state["status"] = "failed"
+        state["error"] = f"خطای آپلودِ پس‌زمینه ({type(e).__name__})"
+    finally:
+        state["event"].set()
+
+
+def _start_preupload(user_id):
+    """Kick off background media upload the moment the destination page is known.
+    Runs for trials and normal posts alike. Safe to call repeatedly: a fresh
+    account/file set replaces any earlier pre-upload."""
+    with user_data_lock:
+        data = user_data.get(user_id)
+        if not data:
+            return
+        # Upload in the same order publish uses (sorted by message_id), so the
+        # pre-uploaded media_items line up with the final post.
+        files = sorted(
+            (dict(f) for f in (data.get("files") or [])),
+            key=lambda f: f.get("message_id", 0),
+        )
+        if not files:
+            return
+        api_key = data.get("zernio_api_key")
+        if not api_key:
+            return
+        cover_file_id = data.get("cover_file_id")
+        sig = _preupload_sig(api_key, files, cover_file_id)
+        existing = data.get("preupload")
+        if existing and existing.get("sig") == sig and existing.get("status") in ("running", "done"):
+            return  # already uploading / uploaded this exact set
+        state = {
+            "sig": sig,
+            "status": "running",
+            "files": files,
+            "cover_file_id": cover_file_id,
+            "api_key": api_key,
+            "media_items": None,
+            "cover_url": None,
+            "error": None,
+            "event": threading.Event(),
+        }
+        data["preupload"] = state
+    threading.Thread(
+        target=_preupload_worker, args=(user_id, state),
+        daemon=True, name=f"preupload-{user_id}",
+    ).start()
+
+
+def _take_preupload(data, timeout=0):
+    """Return (media_items, cover_url) if a finished pre-upload matches the
+    current files/cover/key, else (None, None). Optionally wait up to `timeout`
+    seconds for an in-flight pre-upload to finish."""
+    state = data.get("preupload")
+    if not state:
+        return None, None
+    sig = _preupload_sig(
+        data.get("zernio_api_key"), data.get("files"), data.get("cover_file_id")
+    )
+    if state.get("sig") != sig:
+        return None, None
+    if state.get("status") == "running" and timeout:
+        state["event"].wait(timeout)
+    if state.get("status") != "done":
+        return None, None
+    return state.get("media_items"), state.get("cover_url")
+
+
 @bot.callback_query_handler(func=lambda c: c.data.startswith('acc_'))
 def cb_account(call):
     try:
@@ -1032,6 +1203,9 @@ def cb_account(call):
         except Exception:
             acc_name = acc_id
         user_data[user_id]['account_name'] = acc_name
+        # The destination page is now known → start uploading media in the
+        # background immediately, so confirming later is near-instant.
+        _start_preupload(user_id)
         bot.delete_message(user_id, call.message.message_id)
         if user_data[user_id].get('post_type') == 'story':
             user_data[user_id]['caption'] = ''
@@ -1039,8 +1213,7 @@ def cb_account(call):
         else:
             show_content_model_picker(user_id)
     except Exception as e:
-        print(f"[ERROR] cb_account: {e}")
-        bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
+        _report_error(call.message.chat.id, "انتخاب پیج", e)
 
 
 def show_content_model_picker(user_id):
@@ -1065,6 +1238,7 @@ def show_content_model_picker(user_id):
         label = f"✅ بعدی: {model}" if model == expected else model
         markup.add(types.InlineKeyboardButton(
             label, callback_data=f"modelpick_{models.index(model)}"))
+    markup.add(*_nav_row("nav_account"))
     bot.send_message(
         user_id,
         f"🎬 مدل بعدی این پیج باید «{expected}» باشد تا ترتیب حفظ شود. انتخابش کن:",
@@ -1234,7 +1408,7 @@ def cb_caption_mode(call):
         return
     bot.delete_message(user_id, call.message.message_id)
     if call.data == "caption_manual":
-        message = bot.send_message(user_id, "📝 کپشن بنویس:")
+        message = _prompt_with_nav(user_id, "📝 کپشن بنویس:", "nav_caption")
         bot.register_next_step_handler(message, step_caption)
     else:
         try:
@@ -1275,9 +1449,10 @@ def _ask_caption_topic(user_id):
     if topic:
         _generate_caption_from_topic(user_id, topic)
         return
-    message = bot.send_message(
+    message = _prompt_with_nav(
         user_id,
         "موضوع ویدیو یا پست را در چند خط توضیح بده تا بر اساس الگوی همین پیج کپشن پیشنهاد کنم:",
+        "nav_caption",
     )
     bot.register_next_step_handler(message, step_caption_topic)
 
@@ -1710,6 +1885,7 @@ def show_publish_picker(user_id):
                     label, callback_data=f"slot_{day}_{hour:02d}"))
             markup.add(*buttons)
 
+    markup.add(*_nav_row("nav_caption"))
     if slots:
         bot.send_message(
             user_id,
@@ -1813,6 +1989,7 @@ def show_custom_publish_picker(user_id):
             f"{FARSI_DAYS[candidate.weekday()]} {candidate.day}/{candidate.month}",
             callback_data=f"day_{candidate.strftime('%Y-%m-%d')}"))
 
+    markup.add(*_nav_row("nav_caption"))
     bot.send_message(user_id, "📅 کی استوری بشه؟", reply_markup=markup)
 
 
@@ -1909,8 +2086,7 @@ def cb_day(call):
             user_data[user_id]['schedule_publish_now'] = False
             show_time_picker(user_id, user_data[user_id]['selected_date'])
     except Exception as e:
-        print(f"[ERROR] cb_day: {e}")
-        bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
+        _report_error(call.message.chat.id, "انتخاب روز انتشار", e)
 
 
 def show_time_picker(user_id, selected_date):
@@ -1920,6 +2096,7 @@ def show_time_picker(user_id, selected_date):
         btns.append(types.InlineKeyboardButton(
             f"{hour:02d}:00", callback_data=f"time_{selected_date}_{hour:02d}"))
     markup.add(*btns)
+    markup.add(*_nav_row("nav_day"))
 
     now = tehran_now()
     bot.send_message(user_id, f"⏰ ساعت چند؟\n\nالان: {now.strftime('%H:%M')} تهران", reply_markup=markup)
@@ -1941,8 +2118,7 @@ def cb_time(call):
         bot.delete_message(user_id, call.message.message_id)
         show_confirm(user_id)
     except Exception as e:
-        print(f"[ERROR] cb_time: {e}")
-        bot.send_message(call.message.chat.id, "❌ خطایی رخ داد!")
+        _report_error(call.message.chat.id, "انتخاب ساعت انتشار", e)
 
 
 # UTC offsets (hours) for the client cities in use — all DST-free, so a fixed
@@ -2013,12 +2189,24 @@ def show_confirm(user_id):
     lines.append(f"🎬 {post_type_label} — {media_label}")
     if data.get("content_model"):
         lines.append(f"🏷 مدل محتوا: {data['content_model']}")
+    # Background pre-upload status (started when the page was chosen).
+    pre = data.get("preupload")
+    if pre and pre.get("sig") == _preupload_sig(
+        data.get("zernio_api_key"), data.get("files"), data.get("cover_file_id")
+    ):
+        if pre.get("status") == "done":
+            lines.append("📤 رسانه از قبل آپلود شد ✅ (ثبت سریع خواهد بود)")
+        elif pre.get("status") == "running":
+            lines.append("📤 رسانه در حال آپلود در پس‌زمینه…")
+        elif pre.get("status") == "failed":
+            lines.append("📤 آپلودِ پس‌زمینه ناموفق بود؛ هنگام تایید دوباره تلاش می‌شود")
     lines.append("\nتایید می‌کنی؟")
 
     markup = types.InlineKeyboardMarkup()
     markup.add(
         types.InlineKeyboardButton("✅ تایید", callback_data="confirm_yes"),
         types.InlineKeyboardButton("❌ لغو", callback_data="confirm_no"))
+    markup.add(*_nav_row("nav_day"))
     bot.send_message(user_id, "\n".join(lines), reply_markup=markup)
 
 
@@ -2148,34 +2336,42 @@ def _process_post_in_background(user_id, post, data):
             return
 
         files = data["files"]
-        media_items = []
-        for index, item in enumerate(files, start=1):
-            if not _post_is_uploading(user_id, post_id):
-                return
-            phase = f"آپلود فایل {index} از {len(files)}"
-            url, error = upload_media(
-                bot,
-                item["file_id"],
-                item["type"],
-                mime_type=item.get("mime_type"),
-                file_name=item.get("file_name"),
-                api_key=data.get("zernio_api_key"),
-            )
-            if not url:
-                raise RuntimeError(f"{phase}: {error}")
-            media_items.append({"type": item["type"], "url": url})
+        # Reuse the background pre-upload when it already finished for this exact
+        # media/cover/page — this is the slow part, and it's usually done by now.
+        phase = "آماده‌سازی رسانه"
+        pre_media, pre_cover = _take_preupload(data, timeout=1800)
+        if pre_media is not None:
+            media_items = [dict(m) for m in pre_media]
+            cover_url = pre_cover
+        else:
+            media_items = []
+            for index, item in enumerate(files, start=1):
+                if not _post_is_uploading(user_id, post_id):
+                    return
+                phase = f"آپلود فایل {index} از {len(files)}"
+                url, error = upload_media(
+                    bot,
+                    item["file_id"],
+                    item["type"],
+                    mime_type=item.get("mime_type"),
+                    file_name=item.get("file_name"),
+                    api_key=data.get("zernio_api_key"),
+                )
+                if not url:
+                    raise RuntimeError(f"{phase}: {error}")
+                media_items.append({"type": item["type"], "url": url})
 
-        cover_url = None
-        if data.get("cover_file_id"):
-            if not _post_is_uploading(user_id, post_id):
-                return
-            phase = "آپلود کاور"
-            cover_url, error = upload_media(
-                bot, data["cover_file_id"], "image",
-                api_key=data.get("zernio_api_key"),
-            )
-            if not cover_url:
-                raise RuntimeError(f"{phase}: {error}")
+            cover_url = None
+            if data.get("cover_file_id"):
+                if not _post_is_uploading(user_id, post_id):
+                    return
+                phase = "آپلود کاور"
+                cover_url, error = upload_media(
+                    bot, data["cover_file_id"], "image",
+                    api_key=data.get("zernio_api_key"),
+                )
+                if not cover_url:
+                    raise RuntimeError(f"{phase}: {error}")
 
         account_id = data.get("account_id", "")
         schedule_iso = data.get("schedule_iso") or ""
@@ -2720,7 +2916,10 @@ def cb_week_plan_filter(call):
         pass
     account_filter = None if call.data == "wp_all" else call.data[len("wp_acc_"):]
     bot.answer_callback_query(call.id)
-    render_week_plan(user_id, account_filter)
+    try:
+        render_week_plan(user_id, account_filter)
+    except Exception as e:
+        _report_error(user_id, "نمایش برنامهٔ هفته", e)
 
 
 def render_week_plan(user_id, account_filter=None):
@@ -2749,11 +2948,15 @@ def render_week_plan(user_id, account_filter=None):
 
     tzmap = _account_tz_map()
     items = []  # (tehran_dt, zpost, account_name)
+    errors = []  # (account_name, error_str)
     for acc in accounts:
         aid = acc.get("_id")
         key = acc.get("_zernio_api_key")
         aname = acc.get("name") or aid
-        for zp in list_scheduled_posts(aid, key):
+        zposts, err = list_scheduled_posts(aid, key)
+        if err:
+            errors.append((aname, err))
+        for zp in zposts:
             iso = zp.get("scheduled_utc")
             if not iso:
                 continue
@@ -2767,8 +2970,16 @@ def render_week_plan(user_id, account_filter=None):
                 items.append((teh, zp, aname))
     items.sort(key=lambda x: x[0])
 
+    # Tell the user plainly when a live read failed — they have no Zernio access.
+    if errors:
+        lines = ["⚠️ خواندنِ زندهٔ برنامه از زرنیو برای بعضی پیج‌ها ناموفق بود:"]
+        for aname, err in errors:
+            lines.append(f"• {aname}: {err}")
+        bot.send_message(user_id, "\n".join(lines))
+
     if not items:
-        bot.send_message(user_id, "🗓 هیچ پستِ زمان‌بندی‌شده‌ای در صفِ زرنیو نیست.")
+        if not errors:
+            bot.send_message(user_id, "🗓 هیچ پستِ زمان‌بندی‌شده‌ای در صفِ زرنیو نیست.")
         return
 
     n_story = sum(1 for _, zp, _ in items if zp.get("post_type") == "story")
@@ -2803,7 +3014,17 @@ def render_week_plan(user_id, account_filter=None):
         files = (local or {}).get("media_files") or []
         first = files[0] if files else None
         sent = False
-        if first and first.get("file_id"):
+        # 0) If this post has a dedicated cover, show the cover first — that's
+        #    what actually appears on the grid.
+        local_cover = (local or {}).get("cover_url")
+        if local_cover:
+            try:
+                bot.send_photo(user_id, local_cover, caption="🖼 کاور:\n" + detail, reply_markup=kb)
+                sent = True
+            except Exception as e:
+                print(f"[week-plan] local cover send failed: {e}")
+        # 1) Local file we already have in Telegram → fastest, most reliable.
+        if not sent and first and first.get("file_id"):
             try:
                 if first.get("type") == "video":
                     bot.send_video(user_id, first["file_id"], caption=detail, reply_markup=kb)
@@ -2813,7 +3034,19 @@ def render_week_plan(user_id, account_filter=None):
                     bot.send_photo(user_id, first["file_id"], caption=detail, reply_markup=kb)
                 sent = True
             except Exception as e:
-                print(f"[week-plan] media send failed: {e}")
+                print(f"[week-plan] local media send failed: {e}")
+        # 2) No local file (e.g. created directly in Zernio) → show the cover
+        #    from Zernio so we still SEE what the post looks like.
+        if not sent:
+            cover = zp.get("cover_url") or zp.get("media_url")
+            if cover:
+                try:
+                    bot.send_photo(user_id, cover, caption=detail, reply_markup=kb)
+                    sent = True
+                except Exception as e:
+                    print(f"[week-plan] zernio cover send failed: {e}")
+                    # Couldn't render as a photo (e.g. a raw video URL) → give the link.
+                    detail += f"\n🖼 کاور/رسانه: {cover}"
         if not sent:
             bot.send_message(user_id, detail, reply_markup=kb)
 

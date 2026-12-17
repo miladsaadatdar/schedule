@@ -1058,10 +1058,15 @@ def find_scheduled_post(account_id, caption, schedule_time_iso, api_key):
 
 def list_scheduled_posts(account_id, api_key):
     """Return all currently-scheduled posts for this account, live from Zernio.
-    Each item: {zernio_id, caption, scheduled_utc, post_type, media_url, account_id}."""
+    Each item: {zernio_id, caption, scheduled_utc, post_type, media_url, cover_url, account_id}.
+    Returns (posts, error): error is a human-readable Persian string when the
+    live read failed (so the caller can tell the user plainly, since they have
+    no direct Zernio access), else None."""
     out = []
-    if not (account_id and api_key):
-        return out
+    if not account_id:
+        return out, "شناسهٔ این پیج مشخص نیست."
+    if not api_key:
+        return out, "این پیج در جدول profiles کلیدِ زرنیو (zernio_api_key) ندارد."
     cursor = None
     seen = set()
     try:
@@ -1077,7 +1082,13 @@ def list_scheduled_posts(account_id, api_key):
             )
             if not r.ok:
                 print(f"[list-scheduled] HTTP {r.status_code}")
-                break
+                if r.status_code in (401, 403):
+                    return out, f"زرنیو دسترسی را رد کرد (HTTP {r.status_code}) — کلیدِ این پیج نامعتبر یا منقضی است."
+                if r.status_code == 404:
+                    return out, "این پیج در زرنیو پیدا نشد (HTTP 404)."
+                if r.status_code == 429:
+                    return out, "زرنیو موقتاً درخواست‌ها را محدود کرده (HTTP 429)؛ کمی بعد دوباره امتحان کن."
+                return out, f"زرنیو پاسخِ خطا داد (HTTP {r.status_code})."
             body = r.json()
             posts = body.get("posts") if isinstance(body, dict) else None
             if not isinstance(posts, list):
@@ -1098,15 +1109,35 @@ def list_scheduled_posts(account_id, api_key):
                         elif psd.get("contentType") == "story":
                             post_type = "story"
                 media_url = None
+                cover_url = None
                 media = p.get("media") or p.get("mediaItems") or []
                 if isinstance(media, list) and media and isinstance(media[0], dict):
-                    media_url = media[0].get("url") or media[0].get("thumbnailUrl") or media[0].get("thumbnail")
+                    m0 = media[0]
+                    media_url = m0.get("url") or m0.get("thumbnailUrl") or m0.get("thumbnail")
+                    # Prefer an explicit cover/thumbnail (so a video shows its cover, not a broken video link).
+                    cover_url = (
+                        m0.get("thumbnailUrl") or m0.get("thumbnail")
+                        or m0.get("coverUrl") or m0.get("cover")
+                    )
+                # A post-level cover (e.g. Reel cover) overrides the media thumbnail.
+                for plat in p.get("platforms", []):
+                    if not isinstance(plat, dict):
+                        continue
+                    psd = plat.get("platformSpecificData") or {}
+                    if isinstance(psd, dict):
+                        cover_url = psd.get("coverUrl") or psd.get("thumbnailUrl") or cover_url
+                if not cover_url and media_url:
+                    # Fall back to the media itself if it's an image.
+                    if any(media_url.lower().split("?")[0].endswith(ext)
+                           for ext in (".jpg", ".jpeg", ".png", ".webp")):
+                        cover_url = media_url
                 out.append({
                     "zernio_id": str(p.get("_id") or p.get("id") or ""),
                     "caption": p.get("content") or "",
                     "scheduled_utc": p.get("scheduledFor"),
                     "post_type": post_type,
                     "media_url": media_url,
+                    "cover_url": cover_url,
                     "account_id": str(account_id),
                 })
             pagination = body.get("pagination") or {}
@@ -1114,9 +1145,14 @@ def list_scheduled_posts(account_id, api_key):
             if not isinstance(cursor, str) or not cursor or cursor in seen:
                 break
             seen.add(cursor)
+    except requests.Timeout:
+        return out, "ارتباط با زرنیو زمان‌بر شد (timeout)؛ وضعیت شبکه یا زرنیو را بررسی کن."
+    except requests.ConnectionError:
+        return out, "اتصال به زرنیو برقرار نشد؛ کمی بعد دوباره امتحان کن."
     except Exception as e:
         print(f"[list-scheduled] error: {type(e).__name__}")
-    return out
+        return out, f"خطای غیرمنتظره هنگام خواندن از زرنیو ({type(e).__name__})."
+    return out, None
 
 
 def get_scheduled_post_status(post_id, api_key):
