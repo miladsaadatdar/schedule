@@ -2540,13 +2540,57 @@ def cmd_week_plan(message):
     show_week_plan(message.chat.id)
 
 
+def _post_controls(post):
+    """Inline edit controls shown under each scheduled post."""
+    markup = types.InlineKeyboardMarkup()
+    pid = post.get("id")
+    if post.get("status") == "pending":
+        markup.add(
+            types.InlineKeyboardButton("🕒 تغییر زمان", callback_data=f"posttime_{pid}"),
+            types.InlineKeyboardButton("✏️ تغییر کپشن", callback_data=f"postcaption_{pid}"),
+        )
+        if post.get("post_type") not in ("trial", "story"):
+            markup.add(types.InlineKeyboardButton("🖼 تغییر کاور", callback_data=f"postcover_{pid}"))
+        markup.add(types.InlineKeyboardButton("🗑 لغو این پست", callback_data=f"cancelpost_{pid}"))
+    elif post.get("status") == "failed":
+        markup.add(types.InlineKeyboardButton(
+            "🔁 اصلاح و زمان‌بندی دوباره", callback_data=f"retryfailed_{pid}"
+        ))
+    return markup
+
+
 def show_week_plan(user_id):
+    """Entry point: let the user pick one account or all, then render the plan."""
+    accounts = get_zernio_accounts()
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("📋 همهٔ اکانت‌ها", callback_data="wp_all"))
+    for acc in accounts:
+        name = acc.get("name") or acc.get("username") or acc.get("_id", "?")
+        acc_id = acc.get("_id", "")
+        markup.add(types.InlineKeyboardButton(f"📱 {name}", callback_data=f"wp_acc_{acc_id}"))
+    bot.send_message(user_id, "🗓 برنامهٔ کدام اکانت را می‌خواهی؟", reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "wp_all" or c.data.startswith("wp_acc_"))
+def cb_week_plan_filter(call):
+    user_id = call.message.chat.id
+    try:
+        bot.delete_message(user_id, call.message.message_id)
+    except Exception:
+        pass
+    account_filter = None if call.data == "wp_all" else call.data[len("wp_acc_"):]
+    bot.answer_callback_query(call.id)
+    render_week_plan(user_id, account_filter)
+
+
+def render_week_plan(user_id, account_filter=None):
     posts = get_user_posts(user_id)  # pending + uploading
     now = tehran_now().replace(tzinfo=None)
-    cutoff = now + timedelta(days=7)
 
     upcoming = []
     for post in posts:
+        if account_filter and str(post.get("account_id")) != str(account_filter):
+            continue
         iso = post.get("schedule_iso")
         if not iso:
             continue
@@ -2558,64 +2602,58 @@ def show_week_plan(user_id):
             upcoming.append((dt, post))
     upcoming.sort(key=lambda item: item[0])
 
-    within = [(dt, p) for dt, p in upcoming if dt <= cutoff]
-    beyond = [(dt, p) for dt, p in upcoming if dt > cutoff]
-
-    if not within and not beyond:
-        bot.send_message(user_id, "🗓 هیچ پست یا استوریِ زمان‌بندی‌شده‌ای برای آینده نیست.")
+    if not upcoming:
+        bot.send_message(user_id, "🗓 هیچ پستِ زمان‌بندی‌شده‌ای برای آینده نیست.")
         return
 
     tzmap = _account_tz_map()
-    n_story = sum(1 for _, p in within if p.get("post_type") == "story")
-    n_post = len(within) - n_story
+    n_story = sum(1 for _, p in upcoming if p.get("post_type") == "story")
+    n_post = len(upcoming) - n_story
+    scope = "همهٔ اکانت‌ها" if not account_filter else (upcoming[0][1].get("account") or "این پیج")
+    bot.send_message(
+        user_id,
+        f"🗓 برنامهٔ پست‌های پیشِ‌رو — {scope}\n"
+        f"مجموع: {n_post} پست/ریلز/ترایال و {n_story} استوری",
+    )
 
-    out = ["🗓 برنامهٔ ۷ روز آینده", f"مجموع: {n_post} پست/ریلز/ترایال و {n_story} استوری"]
     cur_date = None
-    for dt, post in within:
+    for dt, post in upcoming:
         day = dt.date()
         if day != cur_date:
             cur_date = day
-            out.append(f"\n📆 {_FA_WEEKDAYS[day.weekday()]} {day.strftime('%d/%m')}")
+            bot.send_message(user_id, f"📆 {_FA_WEEKDAYS[day.weekday()]} {day.strftime('%d/%m')}")
+
         label = _TYPE_LABELS_PLAN.get(post.get("post_type"), "پست")
-        n_files = len(post.get("media_files") or [])
-        if n_files > 1 and post.get("post_type") in (None, "feed"):
-            label = f"پست اسلایدی ({n_files} فایل)"
+        files = post.get("media_files") or []
+        if len(files) > 1 and post.get("post_type") in (None, "feed"):
+            label = f"پست اسلایدی ({len(files)} فایل)"
         equiv = _client_equiv_suffix(post.get("schedule_iso"), tzmap.get(str(post.get("account_id"))))
         model = f" · {post['content_model']}" if post.get("content_model") else ""
-        out.append(f"🕒 {dt.strftime('%H:%M')}{equiv} — {post.get('account', '?')} — {label}{model}")
         caption = (post.get("caption") or "").strip().replace("\n", " ")
+        caption = caption[:120] + "…" if len(caption) > 120 else caption
+        detail = (
+            f"🕒 {dt.strftime('%H:%M')}{equiv} — {label}{model}\n"
+            f"📱 {post.get('account', '?')}"
+        )
         if caption:
-            out.append(f"   📝 {caption[:60] + '…' if len(caption) > 60 else caption}")
+            detail += f"\n📝 {caption}"
 
-    if beyond:
-        out.append(f"\n➕ {len(beyond)} مورد دیگر بعد از این هفته هم زمان‌بندی شده.")
-
-    bot.send_message(user_id, "\n".join(out))
-
-    # Bonus: attach a preview of each post's media (first file). Skip if too many.
-    if len(within) > 20:
-        bot.send_message(user_id, "ℹ️ به‌خاطر تعداد زیاد، محتوا ضمیمه نشد.")
-        return
-    for dt, post in within:
-        files = post.get("media_files") or []
-        if not files:
-            continue
-        first = files[0]
-        fid = first.get("file_id")
-        if not fid:
-            continue
-        cap = f"{post.get('account', '?')} — {_FA_WEEKDAYS[dt.weekday()]} {dt.strftime('%d/%m')} ساعت {dt.strftime('%H:%M')}"
-        if len(files) > 1:
-            cap += f" — اسلایدی ({len(files)} فایل)"
-        try:
-            if first.get("type") == "video":
-                bot.send_video(user_id, fid, caption=cap)
-            elif first.get("type") == "document":
-                bot.send_document(user_id, fid, caption=cap)
-            else:
-                bot.send_photo(user_id, fid, caption=cap)
-        except Exception as e:
-            print(f"[week-plan] media send failed for post {post.get('id')}: {e}")
+        kb = _post_controls(post)
+        first = files[0] if files else None
+        sent = False
+        if first and first.get("file_id"):
+            try:
+                if first.get("type") == "video":
+                    bot.send_video(user_id, first["file_id"], caption=detail, reply_markup=kb)
+                elif first.get("type") == "document":
+                    bot.send_document(user_id, first["file_id"], caption=detail, reply_markup=kb)
+                else:
+                    bot.send_photo(user_id, first["file_id"], caption=detail, reply_markup=kb)
+                sent = True
+            except Exception as e:
+                print(f"[week-plan] media send failed for post {post.get('id')}: {e}")
+        if not sent:
+            bot.send_message(user_id, detail, reply_markup=kb)
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("retryfailed_"))
