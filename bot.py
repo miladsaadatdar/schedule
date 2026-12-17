@@ -132,7 +132,7 @@ def main_menu():
     return markup
 
 
-@bot.message_handler(commands=['start'])
+@bot.message_handler(commands=['start', 'home', 'menu'])
 def cmd_start(message):
     if not check_access(message):
         return
@@ -299,7 +299,7 @@ def _flow_command(message):
     if not parts:
         return None
     command = parts[0].split("@", 1)[0]
-    if command == "/start":
+    if command in ("/start", "/home", "/menu"):
         cmd_start(message)
     elif command == "/schedule_post":
         cmd_schedule(message)
@@ -400,6 +400,29 @@ def collect_media(message):
         )
 
 
+def _nav_row(back_cb=None):
+    """A row with an optional ◀️ back button and a 🏠 home button."""
+    row = []
+    if back_cb:
+        row.append(types.InlineKeyboardButton("◀️ عقب", callback_data=back_cb))
+    row.append(types.InlineKeyboardButton("🏠 خانه", callback_data="menu_home"))
+    return row
+
+
+@bot.callback_query_handler(func=lambda c: c.data in ("nav_type", "nav_account"))
+def cb_nav_back(call):
+    user_id = call.message.chat.id
+    try:
+        bot.delete_message(user_id, call.message.message_id)
+    except Exception:
+        pass
+    bot.answer_callback_query(call.id)
+    if call.data == "nav_type":
+        ask_content_type(user_id)
+    elif call.data == "nav_account":
+        show_account_picker(user_id)
+
+
 def ask_content_type(user_id):
     markup = types.InlineKeyboardMarkup()
     markup.add(
@@ -407,6 +430,7 @@ def ask_content_type(user_id):
         types.InlineKeyboardButton("📷 استوری", callback_data="vtype_story"),
         types.InlineKeyboardButton("⚡ ترایال", callback_data="vtype_trial")
     )
+    markup.add(*_nav_row())
     bot.send_message(user_id, "نوع محتوا رو انتخاب کن:", reply_markup=markup)
 
 
@@ -548,6 +572,7 @@ def show_account_picker(user_id):
             f"📱 {name}", callback_data=f"acc_{key_index}_{acc_id}"
         ))
 
+    markup.add(*_nav_row("nav_type"))
     bot.send_message(user_id, "کدوم پیج؟", reply_markup=markup)
 
 
@@ -1114,6 +1139,7 @@ def show_caption_mode_picker(user_id):
     markup.add(types.InlineKeyboardButton(
         "✍️ نوشتن کپشن دستی", callback_data="caption_manual"
     ))
+    markup.add(*_nav_row("nav_account"))
     bot.send_message(user_id, "برای کپشن چه‌کار کنیم؟", reply_markup=markup)
 
 
