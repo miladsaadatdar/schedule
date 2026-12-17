@@ -1101,14 +1101,82 @@ def show_caption_mode_picker(user_id):
         data = user_data.get(user_id)
         if data and not data.get("caption_approved"):
             data["caption_stage"] = "choosing_mode"
+    files = (user_data.get(user_id) or {}).get("files", [])
+    has_video = any(f.get("type") == "video" for f in files)
     markup = types.InlineKeyboardMarkup()
     markup.add(types.InlineKeyboardButton(
         "✨ تولید کپشن بر اساس موضوع", callback_data="caption_auto"
     ))
+    if has_video:
+        markup.add(types.InlineKeyboardButton(
+            "🎙 بر اساس خودِ ویدیو (از روی صدا)", callback_data="caption_from_video"
+        ))
     markup.add(types.InlineKeyboardButton(
         "✍️ نوشتن کپشن دستی", callback_data="caption_manual"
     ))
     bot.send_message(user_id, "برای کپشن چه‌کار کنیم؟", reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "caption_from_video")
+def cb_caption_from_video(call):
+    user_id = call.message.chat.id
+    video = None
+    ok = False
+    with user_data_lock:
+        data = user_data.get(user_id)
+        if (
+            data and data.get("account_id") and not data.get("caption_approved")
+            and data.get("caption_stage") in (None, "choosing_mode", "generation_failed")
+        ):
+            video = next((f for f in data.get("files", []) if f.get("type") == "video"), None)
+            if video:
+                data["caption_stage"] = "choosing_topic"
+                ok = True
+    if not ok:
+        bot.answer_callback_query(call.id, "این گزینه الان فعال نیست.", show_alert=True)
+        return
+    bot.answer_callback_query(call.id)
+    try:
+        bot.delete_message(user_id, call.message.message_id)
+    except Exception:
+        pass
+    bot.send_message(user_id, "🎙 دارم متنِ ویدیو را استخراج می‌کنم... چند لحظه صبر کن.")
+    threading.Thread(target=_caption_from_video_worker, args=(user_id, video), daemon=True).start()
+
+
+def _caption_from_video_worker(user_id, video):
+    try:
+        with user_data_lock:
+            data = user_data.get(user_id) or {}
+            api_key = data.get("zernio_api_key")
+        url, err = upload_media(
+            bot, video["file_id"], media_type="video",
+            mime_type=video.get("mime_type"), file_name=video.get("file_name"),
+            api_key=api_key,
+        )
+        if not url:
+            bot.send_message(user_id, f"❌ آپلودِ ویدیو برای استخراجِ متن نشد: {err}")
+            _ask_caption_topic(user_id)
+            return
+        from transcriber import transcribe_url
+        text = transcribe_url(url)
+        if not text or len(text.strip()) < 5:
+            bot.send_message(
+                user_id,
+                "⚠️ متنی از ویدیو استخراج نشد (شاید صدا ندارد یا گفتار واضح نیست). "
+                "موضوع را دستی بده:",
+            )
+            _ask_caption_topic(user_id)
+            return
+        bot.send_message(user_id, "✅ متنِ ویدیو استخراج شد؛ دارم کپشن می‌نویسم...")
+        _generate_caption_from_topic(user_id, text)
+    except Exception as e:
+        print(f"[caption-from-video] error: {e}")
+        bot.send_message(user_id, "❌ خطا در استخراجِ متنِ ویدیو. موضوع را دستی بده:")
+        try:
+            _ask_caption_topic(user_id)
+        except Exception:
+            pass
 
 
 @bot.callback_query_handler(func=lambda c: c.data in ("caption_auto", "caption_manual"))
