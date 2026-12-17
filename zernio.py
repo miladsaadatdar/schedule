@@ -279,11 +279,19 @@ def get_timezone_for_account(account_id):
 
 def set_signature_for_account(account_id, signature):
     """Write the page's caption_signature into its profile row (live), so it
-    can be edited from the Telegram bot instead of hand-editing JSON. Returns
-    True on success."""
+    can be edited from the Telegram bot instead of hand-editing JSON.
+    Matches the profile row by its (unique) Zernio API key, so it works even
+    when the profile has no zernio_account_id (account id derived live).
+    Returns True on success."""
     target = str(account_id).strip()
     if not target or not DATABASE_URL:
         return False
+    # The API key uniquely identifies the page's profile row.
+    try:
+        _, key_map = _profile_accounts_from_db()
+    except Exception:
+        key_map = {}
+    api_key = (key_map.get(target) or "").strip()
     import json as _json
     try:
         import psycopg2
@@ -302,11 +310,13 @@ def set_signature_for_account(account_id, signature):
                             d = _json.loads(d)
                         except Exception:
                             continue
-                    if isinstance(d, dict):
-                        aid = str(d.get("zernio_account_id") or d.get("zerno_account_id") or "").strip()
-                        if aid == target:
-                            account = r["account"]
-                            break
+                    if not isinstance(d, dict):
+                        continue
+                    row_key = str(d.get("zernio_api_key") or d.get("zerno_api_key") or "").strip()
+                    row_acc = str(d.get("zernio_account_id") or d.get("zerno_account_id") or "").strip()
+                    if (api_key and row_key == api_key) or (row_acc and row_acc == target):
+                        account = r["account"]
+                        break
                 if account is None:
                     return False
                 cur.execute(
