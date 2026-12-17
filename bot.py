@@ -546,8 +546,11 @@ def step_cover(message):
             data['cover_file_id'] = None
         elif message.photo:
             data['cover_file_id'] = message.photo[-1].file_id
+        elif message.document and (message.document.mime_type or "").lower().startswith("image/"):
+            # Cover sent as a file/document (uncompressed) — accept it too.
+            data['cover_file_id'] = message.document.file_id
         else:
-            msg = bot.send_message(user_id, "عکس بفرست یا /skip یا /done بزن:")
+            msg = bot.send_message(user_id, "عکس بفرست (به‌صورت عکس یا فایلِ تصویری) یا /skip یا /done بزن:")
             bot.register_next_step_handler(msg, step_cover)
             return
 
