@@ -13,8 +13,14 @@ async def main():
     file_id = sys.argv[1]
     output = sys.argv[2]
 
-    app = Client("dlbot", api_id=int(api_id), api_hash=api_hash,
-                 bot_token=bot_token, in_memory=True, no_updates=True)
+    base = dict(api_id=int(api_id), api_hash=api_hash, bot_token=bot_token,
+                in_memory=True, no_updates=True)
+    # Parallel chunk transfers make large downloads much faster where the
+    # installed Pyrogram supports it; fall back gracefully if it doesn't.
+    try:
+        app = Client("dlbot", max_concurrent_transmissions=4, **base)
+    except TypeError:
+        app = Client("dlbot", **base)
     async with app:
         downloaded = await app.download_media(file_id, file_name=output)
         if not downloaded:

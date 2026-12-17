@@ -538,58 +538,61 @@ def _download_from_telegram(bot, file_id, suffix):
             "این متغیر را در Railway بررسی کنید."
         )
 
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            tmp_path = tmp.name
-        print("[dl] trying subprocess Pyrogram/MTProto")
+    # Large file: download via the Pyrogram/MTProto subprocess. Slow networks
+    # can need a while, so we allow a generous timeout and retry once.
+    dl_env = {
+        **os.environ,
+        "TELEGRAM_API_ID": TELEGRAM_API_ID,
+        "TELEGRAM_API_HASH": TELEGRAM_API_HASH,
+        "TELEGRAM_TOKEN": TELEGRAM_TOKEN,
+    }
+    timed_out = False
+    for attempt in range(1, 3):
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                tmp_path = tmp.name
+            print(f"[dl] Pyrogram/MTProto attempt {attempt}")
+            result = subprocess.run(
+                [sys.executable, os.path.join(os.path.dirname(__file__), "downloader.py"),
+                 file_id, tmp_path],
+                capture_output=True,
+                text=True,
+                timeout=600,
+                env=dl_env,
+            )
+            if result.stdout:
+                print(f"[dl] Pyrogram output: {_safe_log_text(result.stdout.strip())}")
+            if result.stderr:
+                print(f"[dl] Pyrogram error: {_safe_log_text(result.stderr.strip())}")
+            if result.returncode == 0 and os.path.getsize(tmp_path) > 0:
+                with open(tmp_path, "rb") as f:
+                    data = f.read()
+                print(f"[dl] pyrogram OK: {len(data)//1024}KB")
+                return data, ""
+            # non-zero / empty: retry once before giving up
+            print(f"[dl] attempt {attempt} failed (rc={result.returncode})")
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            print(f"[dl] attempt {attempt} timed out")
+        except Exception as e:
+            print(f"[dl] attempt {attempt} error: {type(e).__name__}")
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
 
-        result = subprocess.run(
-            [sys.executable, os.path.join(os.path.dirname(__file__), "downloader.py"),
-             file_id, tmp_path],
-            capture_output=True,
-            text=True,
-            timeout=300,
-            env={
-                **os.environ,
-                "TELEGRAM_API_ID": TELEGRAM_API_ID,
-                "TELEGRAM_API_HASH": TELEGRAM_API_HASH,
-                "TELEGRAM_TOKEN": TELEGRAM_TOKEN,
-            },
-        )
-        if result.stdout:
-            print(f"[dl] Pyrogram output: {_safe_log_text(result.stdout.strip())}")
-        if result.stderr:
-            print(f"[dl] Pyrogram error: {_safe_log_text(result.stderr.strip())}")
-
-        if result.returncode == 0 and os.path.getsize(tmp_path) > 0:
-            with open(tmp_path, "rb") as f:
-                data = f.read()
-            print(f"[dl] pyrogram OK: {len(data)//1024}KB")
-            return data, ""
+    if timed_out:
         return None, (
-            "فایل بزرگ‌تر از محدودیت تلگرام است، اما دانلود جایگزین Pyrogram/MTProto ناموفق شد. "
-            "TELEGRAM_TOKEN، TELEGRAM_API_ID و TELEGRAM_API_HASH را در Railway بررسی کنید."
+            "دانلود فایلِ بزرگ بیش از حد طول کشید (دو بار تلاش شد). "
+            "اگر فایل خیلی حجیم است کمی فشرده‌ترش کن یا دوباره از «لیست پست‌ها» تلاش کن."
         )
-    except subprocess.TimeoutExpired:
-        return None, (
-            "دانلود جایگزین Pyrogram/MTProto برای فایل بزرگ بیش از حد طول کشید؛ "
-            "شبکه و تنظیمات Telegram را بررسی کنید و دوباره تلاش کنید."
-        )
-    except Exception as e:
-        print(f"[dl] Pyrogram fallback failed: {type(e).__name__}")
-        return None, (
-            "دانلود جایگزین Pyrogram/MTProto ناموفق شد؛ "
-            "TELEGRAM_TOKEN، TELEGRAM_API_ID و TELEGRAM_API_HASH را بررسی کنید."
-        )
-    finally:
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except FileNotFoundError:
-                pass
-            except OSError as e:
-                print(f"[dl] could not remove temporary file: {type(e).__name__}")
+    return None, (
+        "فایل بزرگ‌تر از محدودیت تلگرام است، اما دانلود جایگزین Pyrogram/MTProto ناموفق شد. "
+        "TELEGRAM_TOKEN، TELEGRAM_API_ID و TELEGRAM_API_HASH را در Railway بررسی کنید."
+    )
 
 
 def _media_content_type(media_type, mime_type, file_name):
