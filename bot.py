@@ -2724,61 +2724,83 @@ def cb_week_plan_filter(call):
 
 
 def render_week_plan(user_id, account_filter=None):
-    posts = get_user_posts(user_id)  # pending + uploading
+    """Read the queue LIVE from Zernio (source of truth), so every scheduled
+    post shows — even ones the local DB doesn't have. Edit buttons attach when
+    a local record matches the Zernio post id."""
+    from zernio import list_scheduled_posts
     now = tehran_now().replace(tzinfo=None)
 
-    upcoming = []
-    for post in posts:
-        if account_filter and str(post.get("account_id")) != str(account_filter):
-            continue
-        iso = post.get("schedule_iso")
-        if not iso:
-            continue
-        try:
-            dt = datetime.fromisoformat(iso)
-        except ValueError:
-            continue
-        if dt >= now:
-            upcoming.append((dt, post))
-    upcoming.sort(key=lambda item: item[0])
-
-    if not upcoming:
-        bot.send_message(user_id, "🗓 هیچ پستِ زمان‌بندی‌شده‌ای برای آینده نیست.")
+    accounts = get_zernio_accounts()
+    if account_filter:
+        accounts = [a for a in accounts if str(a.get("_id")) == str(account_filter)]
+    if not accounts:
+        bot.send_message(user_id, "❌ اکانتی پیدا نشد.")
         return
 
+    # local records (to attach edit controls + fast media preview)
+    local_by_zid = {}
+    try:
+        for lp in (get_user_posts(user_id) or []):
+            zid = lp.get("zernio_post_id")
+            if zid:
+                local_by_zid[str(zid)] = lp
+    except Exception:
+        pass
+
     tzmap = _account_tz_map()
-    n_story = sum(1 for _, p in upcoming if p.get("post_type") == "story")
-    n_post = len(upcoming) - n_story
-    scope = "همهٔ اکانت‌ها" if not account_filter else (upcoming[0][1].get("account") or "این پیج")
+    items = []  # (tehran_dt, zpost, account_name)
+    for acc in accounts:
+        aid = acc.get("_id")
+        key = acc.get("_zernio_api_key")
+        aname = acc.get("name") or aid
+        for zp in list_scheduled_posts(aid, key):
+            iso = zp.get("scheduled_utc")
+            if not iso:
+                continue
+            raw = str(iso).replace("Z", "").split("+")[0].split(".")[0]
+            try:
+                dt_utc = datetime.fromisoformat(raw)
+            except ValueError:
+                continue
+            teh = dt_utc + timedelta(hours=3, minutes=30)  # UTC -> Tehran
+            if teh >= now - timedelta(minutes=2):
+                items.append((teh, zp, aname))
+    items.sort(key=lambda x: x[0])
+
+    if not items:
+        bot.send_message(user_id, "🗓 هیچ پستِ زمان‌بندی‌شده‌ای در صفِ زرنیو نیست.")
+        return
+
+    n_story = sum(1 for _, zp, _ in items if zp.get("post_type") == "story")
+    n_post = len(items) - n_story
+    scope = "همهٔ اکانت‌ها" if not account_filter else (items[0][2] or "این پیج")
     bot.send_message(
         user_id,
-        f"🗓 برنامهٔ پست‌های پیشِ‌رو — {scope}\n"
+        f"🗓 برنامهٔ پست‌های پیشِ‌رو (زنده از زرنیو) — {scope}\n"
         f"مجموع: {n_post} پست/ریلز/ترایال و {n_story} استوری",
     )
 
     cur_date = None
-    for dt, post in upcoming:
-        day = dt.date()
+    for teh, zp, aname in items:
+        day = teh.date()
         if day != cur_date:
             cur_date = day
             bot.send_message(user_id, f"📆 {_FA_WEEKDAYS[day.weekday()]} {day.strftime('%d/%m')}")
 
-        label = _TYPE_LABELS_PLAN.get(post.get("post_type"), "پست")
-        files = post.get("media_files") or []
-        if len(files) > 1 and post.get("post_type") in (None, "feed"):
-            label = f"پست اسلایدی ({len(files)} فایل)"
-        equiv = _client_equiv_suffix(post.get("schedule_iso"), tzmap.get(str(post.get("account_id"))))
-        model = f" · {post['content_model']}" if post.get("content_model") else ""
-        caption = (post.get("caption") or "").strip().replace("\n", " ")
+        local = local_by_zid.get(zp.get("zernio_id"))
+        label = _TYPE_LABELS_PLAN.get(zp.get("post_type"), "پست")
+        teh_iso = teh.isoformat()
+        equiv = _client_equiv_suffix(teh_iso, tzmap.get(str(zp.get("account_id"))))
+        caption = (zp.get("caption") or "").strip().replace("\n", " ")
         caption = caption[:120] + "…" if len(caption) > 120 else caption
-        detail = (
-            f"🕒 {dt.strftime('%H:%M')}{equiv} — {label}{model}\n"
-            f"📱 {post.get('account', '?')}"
-        )
+        detail = f"🕒 {teh.strftime('%H:%M')}{equiv} — {label}\n📱 {aname}"
         if caption:
             detail += f"\n📝 {caption}"
+        if not local:
+            detail += "\nℹ️ این پست در زرنیو هست ولی رکوردِ محلی ندارد؛ ویرایش از اینجا در دسترس نیست."
 
-        kb = _post_controls(post)
+        kb = _post_controls(local) if local else None
+        files = (local or {}).get("media_files") or []
         first = files[0] if files else None
         sent = False
         if first and first.get("file_id"):
@@ -2791,7 +2813,7 @@ def render_week_plan(user_id, account_filter=None):
                     bot.send_photo(user_id, first["file_id"], caption=detail, reply_markup=kb)
                 sent = True
             except Exception as e:
-                print(f"[week-plan] media send failed for post {post.get('id')}: {e}")
+                print(f"[week-plan] media send failed: {e}")
         if not sent:
             bot.send_message(user_id, detail, reply_markup=kb)
 

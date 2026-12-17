@@ -1056,6 +1056,69 @@ def find_scheduled_post(account_id, caption, schedule_time_iso, api_key):
         return None
 
 
+def list_scheduled_posts(account_id, api_key):
+    """Return all currently-scheduled posts for this account, live from Zernio.
+    Each item: {zernio_id, caption, scheduled_utc, post_type, media_url, account_id}."""
+    out = []
+    if not (account_id and api_key):
+        return out
+    cursor = None
+    seen = set()
+    try:
+        while True:
+            params = {"accountId": account_id, "status": "scheduled", "limit": 100, "view": "full"}
+            if cursor:
+                params["cursor"] = cursor
+            r = requests.get(
+                "https://api.zernio.com/v1/posts",
+                headers={"Authorization": f"Bearer {api_key}"},
+                params=params,
+                timeout=20,
+            )
+            if not r.ok:
+                print(f"[list-scheduled] HTTP {r.status_code}")
+                break
+            body = r.json()
+            posts = body.get("posts") if isinstance(body, dict) else None
+            if not isinstance(posts, list):
+                break
+            for p in posts:
+                if not isinstance(p, dict):
+                    continue
+                post_type = "feed"
+                for plat in p.get("platforms", []):
+                    if not isinstance(plat, dict) or str(plat.get("accountId")) != str(account_id):
+                        continue
+                    psd = plat.get("platformSpecificData") or {}
+                    if isinstance(psd, dict):
+                        if psd.get("trialParams"):
+                            post_type = "trial"
+                        elif psd.get("contentType") == "reel":
+                            post_type = "reel"
+                        elif psd.get("contentType") == "story":
+                            post_type = "story"
+                media_url = None
+                media = p.get("media") or p.get("mediaItems") or []
+                if isinstance(media, list) and media and isinstance(media[0], dict):
+                    media_url = media[0].get("url") or media[0].get("thumbnailUrl") or media[0].get("thumbnail")
+                out.append({
+                    "zernio_id": str(p.get("_id") or p.get("id") or ""),
+                    "caption": p.get("content") or "",
+                    "scheduled_utc": p.get("scheduledFor"),
+                    "post_type": post_type,
+                    "media_url": media_url,
+                    "account_id": str(account_id),
+                })
+            pagination = body.get("pagination") or {}
+            cursor = pagination.get("nextCursor") if isinstance(pagination, dict) else None
+            if not isinstance(cursor, str) or not cursor or cursor in seen:
+                break
+            seen.add(cursor)
+    except Exception as e:
+        print(f"[list-scheduled] error: {type(e).__name__}")
+    return out
+
+
 def get_scheduled_post_status(post_id, api_key):
     """Fetch a Zernio post's aggregate status and any platform error."""
     try:
