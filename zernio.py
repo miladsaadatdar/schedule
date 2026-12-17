@@ -277,6 +277,51 @@ def get_timezone_for_account(account_id):
     return None
 
 
+def set_signature_for_account(account_id, signature):
+    """Write the page's caption_signature into its profile row (live), so it
+    can be edited from the Telegram bot instead of hand-editing JSON. Returns
+    True on success."""
+    target = str(account_id).strip()
+    if not target or not DATABASE_URL:
+        return False
+    import json as _json
+    try:
+        import psycopg2
+        import psycopg2.extras
+        conn = psycopg2.connect(DATABASE_URL)
+        conn.autocommit = True
+        try:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SELECT account, data FROM profiles")
+                rows = cur.fetchall()
+                account = None
+                for r in rows:
+                    d = r["data"]
+                    if isinstance(d, str):
+                        try:
+                            d = _json.loads(d)
+                        except Exception:
+                            continue
+                    if isinstance(d, dict):
+                        aid = str(d.get("zernio_account_id") or d.get("zerno_account_id") or "").strip()
+                        if aid == target:
+                            account = r["account"]
+                            break
+                if account is None:
+                    return False
+                cur.execute(
+                    "UPDATE profiles SET data = jsonb_set(data::jsonb, '{caption_signature}', to_jsonb(%s::text)) "
+                    "WHERE account = %s",
+                    (signature, account),
+                )
+                return cur.rowcount > 0
+        finally:
+            conn.close()
+    except Exception as e:
+        print(f"[signature] write failed: {e}")
+        return False
+
+
 def get_signature_for_account(account_id):
     """Return the page's caption_signature (name/contact block) exactly as the
     user wrote it, to append verbatim after an AI-generated caption. '' if none."""

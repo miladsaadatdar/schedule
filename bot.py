@@ -121,6 +121,7 @@ def main_menu():
     markup = types.InlineKeyboardMarkup()
     markup.add(types.InlineKeyboardButton("📅 زمان‌بندی محتوا", callback_data="menu_schedule"))
     markup.add(types.InlineKeyboardButton("✍️ نمونه کپشن هر پیج", callback_data="menu_caption_templates"))
+    markup.add(types.InlineKeyboardButton("🪪 امضا و اطلاعات تماس", callback_data="menu_signature"))
     markup.add(types.InlineKeyboardButton("⚙️ روزها و ساعت‌های انتشار", callback_data="menu_schedule_settings"))
     markup.add(types.InlineKeyboardButton("🎬 مدل‌های محتوای پیج‌ها", callback_data="menu_content_models"))
     markup.add(types.InlineKeyboardButton("🗓 برنامهٔ هفته", callback_data="menu_weekplan"))
@@ -233,7 +234,7 @@ def cmd_cancel_flow(message):
 @bot.callback_query_handler(func=lambda c: c.data in (
     'menu_schedule', 'menu_feed', 'menu_story', 'menu_list', 'menu_cancel',
     'menu_caption_templates', 'menu_schedule_settings', 'menu_content_models',
-    'menu_home', 'menu_weekplan'
+    'menu_home', 'menu_weekplan', 'menu_signature'
 ))
 def cb_menu(call):
     user_id = call.message.chat.id
@@ -250,6 +251,9 @@ def cb_menu(call):
         elif call.data == 'menu_caption_templates':
             bot.delete_message(user_id, call.message.message_id)
             show_template_account_picker(user_id)
+        elif call.data == 'menu_signature':
+            bot.delete_message(user_id, call.message.message_id)
+            show_signature_account_picker(user_id)
         elif call.data == 'menu_schedule_settings':
             bot.delete_message(user_id, call.message.message_id)
             show_schedule_settings(user_id)
@@ -562,6 +566,117 @@ def show_template_account_picker(user_id):
             f"📱 {name}", callback_data=f"templateacc_{key_index}_{acc_id}"
         ))
     bot.send_message(user_id, "نمونهٔ کپشن کدام پیج را می‌خواهی مدیریت کنی؟", reply_markup=markup)
+
+
+signature_setup_data = {}
+
+
+def show_signature_account_picker(user_id):
+    accounts = get_zernio_accounts()
+    if not accounts:
+        bot.send_message(user_id, "❌ هیچ اکانتی متصل نیست!")
+        return
+    markup = types.InlineKeyboardMarkup()
+    for acc in accounts:
+        name = acc.get("name") or acc.get("username") or acc.get("_id", "?")
+        acc_id = acc.get("_id", "")
+        key_index = acc.get("_zernio_key_index", 0)
+        markup.add(types.InlineKeyboardButton(
+            f"📱 {name}", callback_data=f"sigacc_{key_index}_{acc_id}"
+        ))
+    bot.send_message(user_id, "امضا/اطلاعات تماسِ کدام پیج را تنظیم کنی؟", reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith('sigacc_'))
+def cb_signature_account(call):
+    try:
+        user_id = call.message.chat.id
+        _, key_index, account_id = call.data.split('_', 2)
+        name = account_id
+        current = ""
+        try:
+            from zernio import get_display_name_for_account, get_signature_for_account
+            name = get_display_name_for_account(account_id) or account_id
+            current = get_signature_for_account(account_id) or ""
+        except Exception:
+            pass
+        signature_setup_data[user_id] = {
+            "account_id": account_id, "key_index": int(key_index), "account_name": name,
+        }
+        bot.delete_message(user_id, call.message.message_id)
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton(
+            "✏️ " + ("تغییر امضا" if current else "ثبت امضا"), callback_data="sig_edit"
+        ))
+        if current:
+            markup.add(types.InlineKeyboardButton("🗑 حذف امضا", callback_data="sig_delete"))
+        markup.add(types.InlineKeyboardButton("↩️ منوی اصلی", callback_data="menu_home"))
+        text = f"📱 {name}\n\n"
+        text += f"امضای فعلی:\n{current}" if current else "برای این پیج هنوز امضا/اطلاعات تماسی ثبت نشده."
+        bot.send_message(user_id, text, reply_markup=markup)
+        bot.answer_callback_query(call.id)
+    except Exception as error:
+        print(f"[ERROR] cb_signature_account: {error}")
+        bot.answer_callback_query(call.id, "خطا!", show_alert=True)
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "sig_edit")
+def cb_signature_edit(call):
+    user_id = call.message.chat.id
+    acc = signature_setup_data.get(user_id)
+    if not acc:
+        bot.answer_callback_query(call.id, "انتخاب پیج منقضی شده است.", show_alert=True)
+        return
+    bot.delete_message(user_id, call.message.message_id)
+    message = bot.send_message(
+        user_id,
+        "امضا/اطلاعات تماسِ این پیج را دقیقاً همان‌طور که می‌خواهی ته هر کپشن بیاید بفرست "
+        "(چند خط، با ایموجی، شماره، آدرس، لینک...).\n"
+        "همین متن عیناً و بدون تغییر اضافه می‌شود.\nبرای لغو /cancel بزن.",
+    )
+    bot.register_next_step_handler(message, step_signature)
+
+
+def step_signature(message):
+    user_id = message.chat.id
+    acc = signature_setup_data.get(user_id)
+    if not acc:
+        return
+    text = (message.text or "").strip()
+    if text == "/cancel":
+        bot.send_message(user_id, "لغو شد.", reply_markup=main_menu())
+        return
+    if not text:
+        msg = bot.send_message(user_id, "متن خالی بود. دوباره بفرست یا /cancel بزن.")
+        bot.register_next_step_handler(msg, step_signature)
+        return
+    from zernio import set_signature_for_account
+    if set_signature_for_account(acc["account_id"], text):
+        bot.send_message(
+            user_id,
+            f"✅ امضای «{acc['account_name']}» ذخیره شد و از این پس ته هر کپشن می‌آید.",
+            reply_markup=main_menu(),
+        )
+    else:
+        bot.send_message(
+            user_id,
+            "❌ ذخیره نشد. مطمئن شو این پیج در جدول profiles ثبت است.",
+            reply_markup=main_menu(),
+        )
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "sig_delete")
+def cb_signature_delete(call):
+    user_id = call.message.chat.id
+    acc = signature_setup_data.get(user_id)
+    if not acc:
+        bot.answer_callback_query(call.id, "انتخاب پیج منقضی شده است.", show_alert=True)
+        return
+    from zernio import set_signature_for_account
+    set_signature_for_account(acc["account_id"], "")
+    bot.answer_callback_query(call.id, "حذف شد")
+    bot.delete_message(user_id, call.message.message_id)
+    bot.send_message(user_id, "🗑 امضا حذف شد.", reply_markup=main_menu())
 
 
 def _show_template_editor(user_id, account_id, key_index, account_name):
