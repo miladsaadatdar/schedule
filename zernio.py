@@ -514,18 +514,34 @@ def _supabase_error_detail(response):
 
 
 def _download_from_telegram(bot, file_id, suffix):
-    try:
-        file_info = bot.get_file(file_id)
-        file_bytes = bot.download_file(file_info.file_path)
-        if file_bytes and len(file_bytes) > 0:
-            print(f"[dl] standard OK: {len(file_bytes)//1024}KB")
-            return file_bytes, ""
-        return None, "تلگرام فایل خالی برگرداند؛ فایل را دوباره ارسال کنید."
-    except Exception as e:
-        if not _is_telegram_file_too_big(e):
-            print(f"[dl] standard failed: {type(e).__name__}")
-            return None, "دانلود مستقیم از تلگرام ناموفق بود؛ فایل را دوباره بفرستید یا کمی بعد تلاش کنید."
-        print("[dl] standard download reached Telegram's file-size limit")
+    # Standard download for normal-sized files. Transient network/proxy hiccups
+    # (timeouts, 429s, reset connections) must NOT fail the whole post — retry a
+    # few times before giving up. Only a genuine "file too big" skips to MTProto.
+    last_exc = None
+    for attempt in range(1, 4):
+        try:
+            file_info = bot.get_file(file_id)
+            file_bytes = bot.download_file(file_info.file_path)
+            if file_bytes and len(file_bytes) > 0:
+                print(f"[dl] standard OK: {len(file_bytes)//1024}KB (attempt {attempt})")
+                return file_bytes, ""
+            # Empty result is often transient too — retry.
+            last_exc = None
+            print(f"[dl] standard empty (attempt {attempt})")
+        except Exception as e:
+            if _is_telegram_file_too_big(e):
+                print("[dl] standard download reached Telegram's file-size limit")
+                last_exc = "toobig"
+                break
+            last_exc = e
+            print(f"[dl] standard failed (attempt {attempt}): {type(e).__name__}")
+        if attempt < 3:
+            time.sleep(2 * attempt)  # brief backoff: 2s, 4s
+    if last_exc != "toobig":
+        return None, (
+            "دانلود مستقیم از تلگرام بعد از چند تلاش ناموفق بود (مشکلِ گذرای شبکه). "
+            "چند لحظه بعد دوباره امتحان کن."
+        )
 
     if not TELEGRAM_API_ID or not TELEGRAM_API_HASH:
         return None, (
