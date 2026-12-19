@@ -702,64 +702,94 @@ def _is_public_https_url(value):
 
 def _upload_to_zernio(data, file_name, content_type, api_key):
     headers = {"Authorization": f"Bearer {api_key}"}
-    try:
-        presign = requests.post(
-            "https://api.zernio.com/v1/media/presign",
-            headers={**headers, "Content-Type": "application/json"},
-            json={
-                "filename": os.path.basename(file_name),
-                "contentType": content_type,
-                "size": len(data),
-            },
-            timeout=30,
-        )
-        if not presign.ok:
-            try:
-                err_body = presign.json()
-            except Exception:
-                err_body = presign.text[:500]
-            print(f"[upload] Zernio presign failed: HTTP {presign.status_code} — {err_body}")
-            return "", (
-                f"زرنیو نشانی آپلود رسانه را نساخت (HTTP {presign.status_code})؛ "
-                "کلید API و دسترسی حساب را بررسی کنید."
+    # Zernio's presign intermittently returns a transient error (incl. HTTP 400)
+    # even when the key is valid and other files in the same batch succeed. One
+    # bad response must NOT fail the whole post — retry the presign+upload a few
+    # times before giving up.
+    last_err = ""
+    for attempt in range(1, 4):
+        try:
+            presign = requests.post(
+                "https://api.zernio.com/v1/media/presign",
+                headers={**headers, "Content-Type": "application/json"},
+                json={
+                    "filename": os.path.basename(file_name),
+                    "contentType": content_type,
+                    "size": len(data),
+                },
+                timeout=30,
             )
-        upload_data = presign.json()
-        upload_url = upload_data.get("uploadUrl")
-        public_url = upload_data.get("publicUrl")
-        if (
-            not isinstance(upload_url, str)
-            or not _is_public_https_url(upload_url)
-            or not isinstance(public_url, str)
-            or not _is_public_https_url(public_url)
-        ):
-            print("[upload] Zernio returned invalid media URLs")
-            return "", "زرنیو نشانی معتبر HTTPS برای آپلود رسانه برنگرداند."
+            if not presign.ok:
+                try:
+                    err_body = presign.json()
+                except Exception:
+                    err_body = presign.text[:500]
+                print(f"[upload] Zernio presign failed (attempt {attempt}): "
+                      f"HTTP {presign.status_code} — {err_body}")
+                # 401/403 are real auth problems — no point retrying.
+                if presign.status_code in (401, 403):
+                    return "", (
+                        f"زرنیو دسترسی را رد کرد (HTTP {presign.status_code})؛ "
+                        "کلید API این پیج را بررسی کن."
+                    )
+                last_err = (
+                    f"زرنیو نشانی آپلود رسانه را بعد از چند تلاش نساخت "
+                    f"(HTTP {presign.status_code})؛ کمی بعد دوباره امتحان کن."
+                )
+                if attempt < 3:
+                    time.sleep(2 * attempt)
+                    continue
+                return "", last_err
 
-        uploaded = requests.put(
-            upload_url,
-            data=data,
-            headers={"Content-Type": content_type},
-            timeout=300,
-        )
-        if not uploaded.ok:
-            print(f"[upload] Zernio media upload failed: HTTP {uploaded.status_code}")
-            return "", (
-                f"آپلود رسانه به فضای زرنیو ناموفق شد (HTTP {uploaded.status_code})؛ "
-                "کمی بعد دوباره تلاش کنید."
+            upload_data = presign.json()
+            upload_url = upload_data.get("uploadUrl")
+            public_url = upload_data.get("publicUrl")
+            if (
+                not isinstance(upload_url, str)
+                or not _is_public_https_url(upload_url)
+                or not isinstance(public_url, str)
+                or not _is_public_https_url(public_url)
+            ):
+                print("[upload] Zernio returned invalid media URLs")
+                last_err = "زرنیو نشانی معتبر HTTPS برای آپلود رسانه برنگرداند."
+                if attempt < 3:
+                    time.sleep(2 * attempt)
+                    continue
+                return "", last_err
+
+            uploaded = requests.put(
+                upload_url,
+                data=data,
+                headers={"Content-Type": content_type},
+                timeout=300,
             )
-        return public_url, ""
-    except requests.Timeout:
-        print("[upload] Zernio media request timed out")
-        return "", "ارتباط برای آپلود رسانه به زرنیو زمان‌بر شد؛ کمی بعد دوباره تلاش کنید."
-    except requests.ConnectionError:
-        print("[upload] could not connect to Zernio media service")
-        return "", "اتصال به سرویس رسانه زرنیو برقرار نشد؛ وضعیت شبکه را بررسی کنید."
-    except requests.RequestException as e:
-        print(f"[upload] Zernio media request failed: {type(e).__name__}")
-        return "", "درخواست آپلود رسانه به زرنیو ناموفق شد؛ کمی بعد دوباره تلاش کنید."
-    except (TypeError, ValueError, AttributeError) as e:
-        print(f"[upload] invalid Zernio media response: {type(e).__name__}")
-        return "", "پاسخ سرویس رسانه زرنیو معتبر نبود؛ لاگ سرویس را بررسی کنید."
+            if not uploaded.ok:
+                print(f"[upload] Zernio media upload failed (attempt {attempt}): "
+                      f"HTTP {uploaded.status_code}")
+                last_err = (
+                    f"آپلود رسانه به فضای زرنیو ناموفق شد (HTTP {uploaded.status_code})؛ "
+                    "کمی بعد دوباره تلاش کنید."
+                )
+                if attempt < 3:
+                    time.sleep(2 * attempt)
+                    continue
+                return "", last_err
+            return public_url, ""
+        except requests.Timeout:
+            print(f"[upload] Zernio media request timed out (attempt {attempt})")
+            last_err = "ارتباط برای آپلود رسانه به زرنیو زمان‌بر شد؛ کمی بعد دوباره تلاش کنید."
+        except requests.ConnectionError:
+            print(f"[upload] could not connect to Zernio media service (attempt {attempt})")
+            last_err = "اتصال به سرویس رسانه زرنیو برقرار نشد؛ وضعیت شبکه را بررسی کنید."
+        except requests.RequestException as e:
+            print(f"[upload] Zernio media request failed (attempt {attempt}): {type(e).__name__}")
+            last_err = "درخواست آپلود رسانه به زرنیو ناموفق شد؛ کمی بعد دوباره تلاش کنید."
+        except (TypeError, ValueError, AttributeError) as e:
+            print(f"[upload] invalid Zernio media response (attempt {attempt}): {type(e).__name__}")
+            last_err = "پاسخ سرویس رسانه زرنیو معتبر نبود؛ لاگ سرویس را بررسی کنید."
+        if attempt < 3:
+            time.sleep(2 * attempt)
+    return "", last_err or "آپلود رسانه به زرنیو ناموفق شد؛ کمی بعد دوباره تلاش کنید."
 
 
 def upload_media(bot, file_id, media_type="image", mime_type=None, file_name=None,
