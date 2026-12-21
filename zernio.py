@@ -907,15 +907,15 @@ def _normalize_mentions(mentions):
 
 def _build_user_tags(mentions):
     """Build Zernio's userTags array from usernames. Images require x/y (0-1);
-    reels/feed videos ignore them. We stack tags vertically down the center so
-    multiple tags don't overlap on a photo."""
+    reels/feed videos ignore them. Tags sit in the bottom-left corner (out of
+    the way, not center-stage), stacking upward when there's more than one."""
     users = _normalize_mentions(mentions)
     tags = []
     for i, u in enumerate(users):
-        y = 0.25 + i * 0.12
-        if y > 0.9:
-            y = 0.9
-        tags.append({"username": u, "x": 0.5, "y": round(y, 2), "mediaIndex": 0})
+        y = 0.9 - i * 0.1   # start bottom, stack upward
+        if y < 0.35:
+            y = 0.35
+        tags.append({"username": u, "x": 0.12, "y": round(y, 2), "mediaIndex": 0})
     return tags
 
 
@@ -1021,22 +1021,29 @@ def schedule_post_on_zernio(caption, media_items, schedule_time_iso, account_id,
 
 
 def update_scheduled_post(post_id, account_id, api_key, content=None,
-                          scheduled_for=None, cover_url=None, post_type="feed"):
-    """Update an unposted Instagram post in Zernio."""
+                          scheduled_for=None, cover_url=None, post_type="feed",
+                          mentions=None):
+    """Update an unposted Instagram post in Zernio. mentions=None leaves tags
+    untouched; mentions=[] clears them; a list replaces them."""
     payload = {}
     if content is not None:
         payload["content"] = content
     if scheduled_for is not None:
         payload["scheduledFor"] = _schedule_time_with_offset(scheduled_for)
         payload["timezone"] = "Asia/Tehran"
-    if cover_url is not None:
-        platform_data = {"instagramThumbnail": cover_url}
+    if cover_url is not None or mentions is not None:
+        platform_data = {}
+        if cover_url is not None:
+            platform_data["instagramThumbnail"] = cover_url
         if post_type in ("reel", "trial"):
             platform_data["contentType"] = "reel"
         if post_type == "trial":
             platform_data["trialParams"] = {"graduationStrategy": "MANUAL"}
         elif post_type == "story":
             platform_data["contentType"] = "story"
+        if mentions is not None:
+            # [] clears tags, a list sets them.
+            platform_data["userTags"] = _build_user_tags(mentions)
         payload["platforms"] = [{
             "platform": "instagram",
             "accountId": account_id,

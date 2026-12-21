@@ -2459,6 +2459,24 @@ def _process_post_in_background(user_id, post, data):
             idempotency_key=post.get("idempotency_key"),
             mentions=data.get("mentions"),
         )
+        # If it failed and we had mentions, a bad/private username may be the
+        # cause — don't lose the post. Retry once WITHOUT mentions.
+        mention_dropped = False
+        if not success and data.get("mentions"):
+            print("[schedule] retrying without mentions after failure")
+            success, response = schedule_post_on_zernio(
+                data.get("caption", ""),
+                media_items,
+                None if data.get("schedule_publish_now") else schedule_iso,
+                account_id,
+                post_type=post_type,
+                cover_url=cover_url,
+                api_key=data.get("zernio_api_key"),
+                return_details=True,
+                idempotency_key=post.get("idempotency_key"),
+                mentions=None,
+            )
+            mention_dropped = success
         if not success:
             message = _schedule_failure_message(post_type, response)
             update_post_fields(
@@ -2480,11 +2498,16 @@ def _process_post_in_background(user_id, post, data):
             post_type=post_type,
             cover_url=cover_url,
         )
+        note = (
+            "\n⚠️ منشن‌ها اعمال نشد (احتمالاً یکی از آیدی‌ها نامعتبر یا خصوصی بود)؛ "
+            "پست بدون منشن ثبت شد."
+        ) if mention_dropped else ""
         bot.send_message(
             user_id,
             f"✅ پست {post_id} زمان‌بندی شد!\n"
             f"📱 {data.get('account_name', '?')}\n"
-            f"📅 {data.get('schedule_display', '')}",
+            f"📅 {data.get('schedule_display', '')}"
+            f"{note}",
         )
     except ZernioScheduleOutcomeUnknown as error:
         if (
@@ -2634,6 +2657,7 @@ def _process_story_batch(user_id, post, data):
             )
             first_story_time = post.get("schedule_iso")
             scheduled_for = first_story_time if index == 0 else None
+            story_mentions = data.get("mentions") if index == 0 else None
             success, response = schedule_post_on_zernio(
                 "",
                 [media_item],
@@ -2643,8 +2667,22 @@ def _process_story_batch(user_id, post, data):
                 api_key=api_key,
                 return_details=True,
                 idempotency_key=state["idempotency_key"],
-                mentions=data.get("mentions") if index == 0 else None,
+                mentions=story_mentions,
             )
+            # Bad/private mention shouldn't sink the story — retry without it.
+            if not success and story_mentions:
+                print("[story] retrying without mentions after failure")
+                success, response = schedule_post_on_zernio(
+                    "",
+                    [media_item],
+                    scheduled_for,
+                    post.get("account_id"),
+                    post_type="story",
+                    api_key=api_key,
+                    return_details=True,
+                    idempotency_key=state["idempotency_key"],
+                    mentions=None,
+                )
             if not success:
                 progress[index] = dict(
                     progress[index], status="failed", error=str(response)
@@ -2957,6 +2995,7 @@ def _post_controls(post):
         )
         if post.get("post_type") not in ("trial", "story"):
             markup.add(types.InlineKeyboardButton("🖼 تغییر کاور", callback_data=f"postcover_{pid}"))
+        markup.add(types.InlineKeyboardButton("🏷 منشن اکانت", callback_data=f"postmention_{pid}"))
         markup.add(types.InlineKeyboardButton("🗑 لغو این پست", callback_data=f"cancelpost_{pid}"))
     elif post.get("status") == "failed":
         markup.add(types.InlineKeyboardButton(
@@ -3242,6 +3281,7 @@ def _ask_post_edit(call, edit_type, prompt):
         "caption": step_post_caption,
         "time": step_post_time,
         "cover": step_post_cover,
+        "mention": step_post_mention,
     }
     bot.register_next_step_handler(message, handlers[edit_type])
     bot.answer_callback_query(call.id)
@@ -3264,6 +3304,40 @@ def cb_post_time(call):
 @bot.callback_query_handler(func=lambda c: c.data.startswith("postcover_"))
 def cb_post_cover(call):
     _ask_post_edit(call, "cover", "عکس کاور جدید را بفرست؛ برای لغو /cancel بزن.")
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("postmention_"))
+def cb_post_mention(call):
+    _ask_post_edit(
+        call,
+        "mention",
+        "آیدیِ اینستاگرامِ اکانت(ها) را بفرست تا در این پست تگ/منشن شوند "
+        "(چندتا با فاصله یا کاما). برای پاک‌کردنِ همه «حذف» و برای لغو /cancel بزن.",
+    )
+
+
+def step_post_mention(message):
+    user_id = message.chat.id
+    edit, post = _get_post_edit_data(message, "mention")
+    if not edit:
+        return
+    text = (message.text or "").strip()
+    post_edit_data.pop(user_id, None)
+    if text in ("حذف", "پاک", "delete", "clear"):
+        _start_post_update(user_id, post, {"mentions": []})
+        return
+    raw = re.split(r"[\s,،]+", text)
+    cleaned = []
+    seen = set()
+    for r in raw:
+        u = r.strip().lstrip("@").strip().split("/")[-1].split("?")[0].strip()
+        if u and u.lower() not in seen and re.match(r"^[A-Za-z0-9._]{1,30}$", u):
+            seen.add(u.lower())
+            cleaned.append(u)
+    if not cleaned:
+        bot.send_message(user_id, "آیدیِ معتبری پیدا نشد؛ تغییری اعمال نشد.")
+        return
+    _start_post_update(user_id, post, {"mentions": cleaned[:20]})
 
 
 def _get_post_edit_data(message, expected_type):
@@ -3429,7 +3503,23 @@ def _apply_post_update(user_id, post, update_values, cover_file):
         scheduled_for=update_values.get("scheduled_for"),
         cover_url=cover_url,
         post_type=post.get("post_type", "feed"),
+        mentions=update_values.get("mentions"),
     )
+    # Bad/private mention shouldn't block the edit — retry without touching tags.
+    mention_dropped = False
+    if not success and update_values.get("mentions") is not None:
+        print("[post-edit] retrying without mentions after failure")
+        success, response = update_scheduled_post(
+            post["zernio_post_id"],
+            post.get("account_id"),
+            api_key,
+            content=update_values.get("content"),
+            scheduled_for=update_values.get("scheduled_for"),
+            cover_url=cover_url,
+            post_type=post.get("post_type", "feed"),
+            mentions=None,
+        )
+        mention_dropped = success
     if not success:
         update_post_fields(
             user_id, post_id, error_message=f"ویرایش در زرنیو ناموفق شد ({response})."
@@ -3446,7 +3536,10 @@ def _apply_post_update(user_id, post, update_values, cover_file):
         fields["cover_url"] = cover_url
     fields["error_message"] = None
     update_post_fields(user_id, post_id, **fields)
-    bot.send_message(user_id, f"✅ تغییرات پست {post_id} ذخیره شد.")
+    note = (
+        "\n⚠️ منشن‌ها اعمال نشد (آیدی نامعتبر/خصوصی)؛ بقیهٔ تغییرات ذخیره شد."
+    ) if mention_dropped else ""
+    bot.send_message(user_id, f"✅ تغییرات پست {post_id} ذخیره شد.{note}")
 
 
 @bot.message_handler(commands=['cancel_post'])
