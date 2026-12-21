@@ -2189,6 +2189,9 @@ def show_confirm(user_id):
     lines.append(f"🎬 {post_type_label} — {media_label}")
     if data.get("content_model"):
         lines.append(f"🏷 مدل محتوا: {data['content_model']}")
+    mentions = data.get("mentions") or []
+    if mentions:
+        lines.append("🏷 منشن: " + " ".join("@" + m for m in mentions))
     # Background pre-upload status (started when the page was chosen).
     pre = data.get("preupload")
     if pre and pre.get("sig") == _preupload_sig(
@@ -2203,11 +2206,76 @@ def show_confirm(user_id):
     lines.append("\nتایید می‌کنی؟")
 
     markup = types.InlineKeyboardMarkup()
+    mention_label = "🏷 ویرایش منشن" if mentions else "🏷 منشن اکانت"
+    markup.add(types.InlineKeyboardButton(mention_label, callback_data="mention_edit"))
     markup.add(
         types.InlineKeyboardButton("✅ تایید", callback_data="confirm_yes"),
         types.InlineKeyboardButton("❌ لغو", callback_data="confirm_no"))
     markup.add(*_nav_row("nav_day"))
     bot.send_message(user_id, "\n".join(lines), reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "mention_edit")
+def cb_mention_edit(call):
+    user_id = call.message.chat.id
+    if user_id not in user_data:
+        bot.answer_callback_query(call.id, "فرایند پیدا نشد.", show_alert=True)
+        return
+    bot.answer_callback_query(call.id)
+    try:
+        bot.delete_message(user_id, call.message.message_id)
+    except Exception:
+        pass
+    current = user_data[user_id].get("mentions") or []
+    cur_line = ("منشن‌های فعلی: " + " ".join("@" + m for m in current) + "\n\n") if current else ""
+    msg = _prompt_with_nav(
+        user_id,
+        f"{cur_line}آیدیِ اینستاگرامِ اکانت(ها) رو بفرست تا تو این پست تگ/منشن بشن.\n"
+        "می‌تونی چندتا رو با فاصله یا کاما بفرستی (مثلا: milad.saadatt drjtsierra).\n"
+        "برای پاک‌کردنِ همه، «حذف» بفرست. برای رد شدن /skip بزن.",
+        "nav_day",
+    )
+    bot.register_next_step_handler(msg, step_mentions)
+
+
+def step_mentions(message):
+    user_id = message.chat.id
+    if _flow_command(message):
+        return
+    if user_id not in user_data:
+        return
+    text = (message.text or "").strip()
+    if text == "/skip":
+        show_confirm(user_id)
+        return
+    if text in ("حذف", "پاک", "delete", "clear"):
+        user_data[user_id]["mentions"] = []
+        bot.send_message(user_id, "🏷 همهٔ منشن‌ها پاک شد.")
+        show_confirm(user_id)
+        return
+    # Split on spaces, commas, newlines; strip @ and urls.
+    raw = re.split(r"[\s,،]+", text)
+    cleaned = []
+    seen = set()
+    for r in raw:
+        u = r.strip().lstrip("@").strip()
+        u = u.split("/")[-1].split("?")[0].strip()
+        if u and u.lower() not in seen and re.match(r"^[A-Za-z0-9._]{1,30}$", u):
+            seen.add(u.lower())
+            cleaned.append(u)
+    if not cleaned:
+        msg = _prompt_with_nav(
+            user_id,
+            "آیدیِ معتبری پیدا نشد. فقط حروف، عدد، نقطه و آندرلاین مجازه. دوباره بفرست یا /skip بزن.",
+            "nav_day",
+        )
+        bot.register_next_step_handler(msg, step_mentions)
+        return
+    if len(cleaned) > 20:
+        cleaned = cleaned[:20]
+    user_data[user_id]["mentions"] = cleaned
+    bot.send_message(user_id, "🏷 منشن ثبت شد: " + " ".join("@" + m for m in cleaned))
+    show_confirm(user_id)
 
 
 # ─── تایید و آپلود ───
@@ -2389,6 +2457,7 @@ def _process_post_in_background(user_id, post, data):
             api_key=data.get("zernio_api_key"),
             return_details=True,
             idempotency_key=post.get("idempotency_key"),
+            mentions=data.get("mentions"),
         )
         if not success:
             message = _schedule_failure_message(post_type, response)
@@ -2574,6 +2643,7 @@ def _process_story_batch(user_id, post, data):
                 api_key=api_key,
                 return_details=True,
                 idempotency_key=state["idempotency_key"],
+                mentions=data.get("mentions") if index == 0 else None,
             )
             if not success:
                 progress[index] = dict(

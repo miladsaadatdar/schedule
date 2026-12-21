@@ -887,9 +887,42 @@ def upload_media(bot, file_id, media_type="image", mime_type=None, file_name=Non
         return "", "خطای غیرمنتظره هنگام آپلود به Supabase رخ داد؛ لاگ سرویس را بررسی کنید."
 
 
+def _normalize_mentions(mentions):
+    """Clean a list of Instagram usernames: drop @, spaces, blanks; dedupe,
+    keep order. Returns a list of bare usernames."""
+    out = []
+    seen = set()
+    for raw in (mentions or []):
+        if not raw:
+            continue
+        u = str(raw).strip().lstrip("@").strip()
+        # keep only the handle (no url, no spaces)
+        u = u.split("/")[-1].split("?")[0].strip()
+        if not u or u.lower() in seen:
+            continue
+        seen.add(u.lower())
+        out.append(u)
+    return out
+
+
+def _build_user_tags(mentions):
+    """Build Zernio's userTags array from usernames. Images require x/y (0-1);
+    reels/feed videos ignore them. We stack tags vertically down the center so
+    multiple tags don't overlap on a photo."""
+    users = _normalize_mentions(mentions)
+    tags = []
+    for i, u in enumerate(users):
+        y = 0.25 + i * 0.12
+        if y > 0.9:
+            y = 0.9
+        tags.append({"username": u, "x": 0.5, "y": round(y, 2), "mediaIndex": 0})
+    return tags
+
+
 def schedule_post_on_zernio(caption, media_items, schedule_time_iso, account_id,
                             post_type="feed", cover_url=None, api_key=None,
-                            return_details=False, idempotency_key=None):
+                            return_details=False, idempotency_key=None,
+                            mentions=None):
     try:
         api_key = api_key or (ZERNIO_API_KEYS[0] if ZERNIO_API_KEYS else None)
         if not api_key:
@@ -905,6 +938,10 @@ def schedule_post_on_zernio(caption, media_items, schedule_time_iso, account_id,
             psd["contentType"] = "story"
         if cover_url:
             psd["instagramThumbnail"] = cover_url
+
+        user_tags = _build_user_tags(mentions)
+        if user_tags:
+            psd["userTags"] = user_tags
 
         if psd:
             platform_entry["platformSpecificData"] = psd
