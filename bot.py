@@ -1,3 +1,4 @@
+import logging
 import mimetypes
 import os
 import threading
@@ -1640,10 +1641,11 @@ def cb_caption_result(call):
     if failure:
         bot.answer_callback_query(call.id, failure, show_alert=True)
         return
-    # Manual edit: keep the suggestion visible so the user can copy and tweak it.
+    # Manual edit: delete the preview so the caption isn't shown twice
+    # (once in the old preview and once in the clean copy below).
     if call.data == "caption_edit_generated":
         try:
-            bot.edit_message_reply_markup(user_id, call.message.message_id, reply_markup=None)
+            bot.delete_message(user_id, call.message.message_id)
         except Exception:
             pass
         current = (data.get("caption") or "").strip()
@@ -2177,7 +2179,12 @@ def show_confirm(user_id):
     file_count = len(data.get('files', []))
     pt = data.get('post_type', 'feed')
     post_type_label = {"reel": "ریلز", "trial": "ترایال", "feed": "پست", "story": "استوری"}.get(pt, "پست")
-    media_label = f"{file_count} فایل (اسلایدی)" if file_count > 1 else ('ویدیو' if data.get('files', [{}])[0].get('type') == 'video' else 'عکس')
+    if file_count > 1:
+        media_label = f"{file_count} فایل (اسلایدی)"
+    elif file_count == 1:
+        media_label = 'ویدیو' if data['files'][0].get('type') == 'video' else 'عکس'
+    else:
+        media_label = 'بدون فایل'
     schedule_display = data.get('schedule_display', '')
 
     lines = ["✅ خلاصه:\n"]
@@ -2288,7 +2295,11 @@ def step_mentions(message):
         cleaned = cleaned[:20]
     user_data[user_id]["mentions"] = cleaned
     bot.send_message(user_id, "🏷 منشن ثبت شد: " + " ".join("@" + m for m in cleaned))
-    show_confirm(user_id)
+    try:
+        show_confirm(user_id)
+    except Exception as exc:
+        logging.exception("show_confirm failed after step_mentions")
+        bot.send_message(user_id, f"❌ خطا در نمایش تأیید: {exc}")
 
 
 # ─── تایید و آپلود ───
