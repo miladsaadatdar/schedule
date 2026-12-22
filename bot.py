@@ -451,6 +451,17 @@ def _nav_markup(back_cb=None):
     return types.InlineKeyboardMarkup().add(*_nav_row(back_cb))
 
 
+def _done_markup(account_id=None):
+    """Buttons shown after a post is scheduled: jump to this page's week plan,
+    or go Home — so the user isn't left with a dead end."""
+    m = types.InlineKeyboardMarkup()
+    if account_id:
+        m.add(types.InlineKeyboardButton(
+            "🗓 برنامهٔ هفتهٔ این پیج", callback_data=f"wp_acc_{account_id}"))
+    m.add(types.InlineKeyboardButton("🏠 خانه", callback_data="menu_home"))
+    return m
+
+
 def _fmt_mentions(mentions):
     """Render @usernames cleanly inside RTL Persian text. Each handle is wrapped
     in an LTR isolate so the @ stays on the left and the order isn't scrambled;
@@ -2560,6 +2571,7 @@ def _process_post_in_background(user_id, post, data):
             f"📱 {data.get('account_name', '?')}\n"
             f"📅 {data.get('schedule_display', '')}"
             f"{note}",
+            reply_markup=_done_markup(data.get("account_id")),
         )
     except ZernioScheduleOutcomeUnknown as error:
         if (
@@ -2815,6 +2827,7 @@ def _process_story_batch(user_id, post, data):
         user_id,
         f"✅ همهٔ {len(media_items)} استوری به‌ترتیب منتشر شدند.\n"
         f"📱 {post.get('account', '?')}",
+        reply_markup=_done_markup(post.get("account_id") or data.get("account_id")),
     )
 
 
