@@ -451,6 +451,13 @@ def _nav_markup(back_cb=None):
     return types.InlineKeyboardMarkup().add(*_nav_row(back_cb))
 
 
+def _fmt_mentions(mentions):
+    """Render @usernames cleanly inside RTL Persian text. Each handle is wrapped
+    in an LTR isolate so the @ stays on the left and the order isn't scrambled;
+    one per line keeps it unambiguous."""
+    return "\n".join(f"\u2066@{m}\u2069" for m in (mentions or []))
+
+
 def _prompt_with_nav(user_id, text, back_cb=None):
     """Send a prompt that carries ◀️ back + 🏠 home, and return the message so
     the caller can register_next_step_handler on it."""
@@ -2212,7 +2219,7 @@ def show_confirm(user_id):
         lines.append(f"🏷 مدل محتوا: {data['content_model']}")
     mentions = data.get("mentions") or []
     if mentions:
-        lines.append("🏷 منشن: " + " ".join("@" + m for m in mentions))
+        lines.append("🏷 منشن:\n" + _fmt_mentions(mentions))
     # Background pre-upload status (started when the page was chosen).
     pre = data.get("preupload")
     if pre and pre.get("sig") == _preupload_sig(
@@ -2248,7 +2255,7 @@ def cb_mention_edit(call):
     except Exception:
         pass
     current = user_data[user_id].get("mentions") or []
-    cur_line = ("منشن‌های فعلی: " + " ".join("@" + m for m in current) + "\n\n") if current else ""
+    cur_line = ("منشن‌های فعلی:\n" + _fmt_mentions(current) + "\n\n") if current else ""
     msg = _prompt_with_nav(
         user_id,
         f"{cur_line}آیدیِ اینستاگرامِ اکانت(ها) رو بفرست تا تو این پست تگ/منشن بشن.\n"
@@ -2295,7 +2302,7 @@ def step_mentions(message):
     if len(cleaned) > 20:
         cleaned = cleaned[:20]
     user_data[user_id]["mentions"] = cleaned
-    bot.send_message(user_id, "🏷 منشن ثبت شد: " + " ".join("@" + m for m in cleaned))
+    bot.send_message(user_id, "🏷 منشن ثبت شد:\n" + _fmt_mentions(cleaned))
     try:
         show_confirm(user_id)
     except Exception as exc:
