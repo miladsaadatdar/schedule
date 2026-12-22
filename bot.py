@@ -59,6 +59,9 @@ bot = telebot.TeleBot(TELEGRAM_TOKEN)
 user_data = {}
 user_data_lock = threading.RLock()
 scheduling_lock = threading.Lock()
+# Guards against a double-tapped / double-delivered "تایید" creating two posts.
+_confirm_lock = threading.Lock()
+_confirm_active = set()
 media_feedback_timers = {}
 template_setup_data = {}
 content_model_setup_data = {}
@@ -1174,8 +1177,15 @@ def _take_preupload(data, timeout=0):
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith('acc_'))
 def cb_account(call):
+    user_id = call.message.chat.id
     try:
-        user_id = call.message.chat.id
+        bot.answer_callback_query(call.id)
+    except Exception:
+        pass
+    if user_id not in user_data:
+        bot.send_message(user_id, "این فرایند منقضی شده؛ لطفاً از /start دوباره شروع کن.")
+        return
+    try:
         _, key_index, acc_id = call.data.split('_', 2)
         key_index = int(key_index)
         from zernio import get_api_key_for_account
@@ -1206,7 +1216,10 @@ def cb_account(call):
         # The destination page is now known → start uploading media in the
         # background immediately, so confirming later is near-instant.
         _start_preupload(user_id)
-        bot.delete_message(user_id, call.message.message_id)
+        try:
+            bot.delete_message(user_id, call.message.message_id)
+        except Exception:
+            pass  # old/already-deleted message — harmless
         if user_data[user_id].get('post_type') == 'story':
             user_data[user_id]['caption'] = ''
             show_publish_picker(user_id)
@@ -2282,13 +2295,30 @@ def step_mentions(message):
 
 @bot.callback_query_handler(func=lambda c: c.data == "confirm_yes")
 def cb_confirm(call):
+    user_id = call.message.chat.id
+    # Re-entry guard: a fast double-tap (or Telegram re-delivering the callback)
+    # must NOT create a second post. Only the first tap proceeds.
+    with _confirm_lock:
+        if user_id in _confirm_active:
+            try:
+                bot.answer_callback_query(call.id, "در حال ثبت است، یه لحظه صبر کن…")
+            except Exception:
+                pass
+            return
+        _confirm_active.add(user_id)
     try:
-        user_id = call.message.chat.id
         data = user_data.get(user_id)
         if not data:
             bot.answer_callback_query(call.id, "فرایند زمان‌بندی پیدا نشد.", show_alert=True)
             return
-        bot.delete_message(user_id, call.message.message_id)
+        try:
+            bot.answer_callback_query(call.id)
+        except Exception:
+            pass
+        try:
+            bot.delete_message(user_id, call.message.message_id)
+        except Exception:
+            pass
         files = sorted(
             (dict(item) for item in data.get("files", [])),
             key=lambda item: item.get("message_id", 0),
@@ -2391,6 +2421,9 @@ def cb_confirm(call):
             call.message.chat.id,
             "ثبت درخواست شروع نشد. پست در فهرست بررسی خطا را ببین و دوباره تلاش کن.",
         )
+    finally:
+        with _confirm_lock:
+            _confirm_active.discard(user_id)
 
 
 def _process_post_in_background(user_id, post, data):
