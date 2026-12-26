@@ -970,49 +970,63 @@ def schedule_post_on_zernio(caption, media_items, schedule_time_iso, account_id,
         }
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
-        resp = requests.post(
-            "https://api.zernio.com/v1/posts",
-            headers=headers,
-            json=payload,
-            timeout=30,
-        )
-        if not resp.ok:
+        # With an idempotency key it's safe to retry a dropped/5xx request:
+        # Zernio dedupes on the key, so we never create a duplicate. Without a
+        # key we must not retry (could double-post) — stay conservative.
+        can_retry = bool(idempotency_key)
+        max_attempts = 3 if can_retry else 1
+        last_unknown = None
+        for attempt in range(1, max_attempts + 1):
             try:
-                err_body = resp.json()
-            except Exception:
-                err_body = resp.text[:500]
-            print(f"[schedule] HTTP {resp.status_code} — {err_body}")
-        else:
-            print(f"[schedule] HTTP {resp.status_code}")
-        if resp.status_code >= 500:
-            raise ZernioScheduleOutcomeUnknown(
-                f"زرنیو خطای سرور داد (HTTP {resp.status_code}) و مشخص نیست درخواست ثبت شده یا نه."
-            )
-        if return_details and resp.ok:
-            try:
-                body = resp.json()
-            except (ValueError, AttributeError):
-                body = {}
-            if not isinstance(body, dict):
-                body = {}
-            post = body.get("post") or body
-            if not isinstance(post, dict):
-                post = {}
-            return True, {
-                "http_status": f"HTTP {resp.status_code}",
-                "post_id": post.get("_id") or post.get("id") or body.get("postId"),
-            }
-        return resp.ok, f"HTTP {resp.status_code}"
-    except (requests.ConnectionError, requests.Timeout) as e:
-        print(f"[schedule] connection lost; outcome unknown ({type(e).__name__})")
-        raise ZernioScheduleOutcomeUnknown(
-            "ارتباط با زرنیو هنگام ثبت درخواست قطع شد و پاسخ نهایی دریافت نشد."
-        ) from e
-    except requests.RequestException as e:
-        print(f"[schedule] request outcome unknown ({type(e).__name__})")
-        raise ZernioScheduleOutcomeUnknown(
-            "درخواست به زرنیو ارسال شد اما پاسخ قطعی دریافت نشد."
-        ) from e
+                resp = requests.post(
+                    "https://api.zernio.com/v1/posts",
+                    headers=headers,
+                    json=payload,
+                    timeout=30,
+                )
+            except (requests.ConnectionError, requests.Timeout, requests.RequestException) as e:
+                print(f"[schedule] connection/outcome unknown (attempt {attempt}): {type(e).__name__}")
+                last_unknown = (
+                    "ارتباط با زرنیو هنگام ثبت درخواست قطع شد و پاسخ نهایی دریافت نشد."
+                )
+                if can_retry and attempt < max_attempts:
+                    time.sleep(2 * attempt)
+                    continue
+                raise ZernioScheduleOutcomeUnknown(last_unknown) from e
+
+            if not resp.ok:
+                try:
+                    err_body = resp.json()
+                except Exception:
+                    err_body = resp.text[:500]
+                print(f"[schedule] HTTP {resp.status_code} — {err_body} (attempt {attempt})")
+            else:
+                print(f"[schedule] HTTP {resp.status_code} (attempt {attempt})")
+
+            if resp.status_code >= 500:
+                last_unknown = (
+                    f"زرنیو خطای سرور داد (HTTP {resp.status_code}) و مشخص نیست درخواست ثبت شده یا نه."
+                )
+                if can_retry and attempt < max_attempts:
+                    time.sleep(2 * attempt)
+                    continue
+                raise ZernioScheduleOutcomeUnknown(last_unknown)
+
+            if return_details and resp.ok:
+                try:
+                    body = resp.json()
+                except (ValueError, AttributeError):
+                    body = {}
+                if not isinstance(body, dict):
+                    body = {}
+                post = body.get("post") or body
+                if not isinstance(post, dict):
+                    post = {}
+                return True, {
+                    "http_status": f"HTTP {resp.status_code}",
+                    "post_id": post.get("_id") or post.get("id") or body.get("postId"),
+                }
+            return resp.ok, f"HTTP {resp.status_code}"
     except ZernioScheduleOutcomeUnknown:
         raise
     except Exception as e:
