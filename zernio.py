@@ -1012,6 +1012,23 @@ def schedule_post_on_zernio(caption, media_items, schedule_time_iso, account_id,
                     continue
                 raise ZernioScheduleOutcomeUnknown(last_unknown)
 
+            # 409 on a retry with the same Idempotency-Key = the post was already
+            # created by a previous attempt. That's success, not a failure.
+            if resp.status_code == 409 and idempotency_key:
+                print("[schedule] 409 on idempotent retry → post already created, treating as success")
+                post_id_val = None
+                try:
+                    body = resp.json()
+                    if isinstance(body, dict):
+                        p = body.get("post") or body
+                        if isinstance(p, dict):
+                            post_id_val = p.get("_id") or p.get("id") or body.get("postId")
+                except Exception:
+                    pass
+                if return_details:
+                    return True, {"http_status": "HTTP 409 (idempotent)", "post_id": post_id_val}
+                return True, "HTTP 409 (idempotent)"
+
             if return_details and resp.ok:
                 try:
                     body = resp.json()
