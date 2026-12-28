@@ -611,6 +611,47 @@ def _download_from_telegram(bot, file_id, suffix):
     )
 
 
+_CONVERT_IMAGE_EXTS = {"heic", "heif", "webp", "tif", "tiff", "bmp", "avif"}
+
+
+def _normalize_image_for_instagram(data, ct, ext):
+    """Convert an image Instagram won't accept (HEIC/HEIF/WEBP/TIFF/…) to JPEG.
+    JPEG/PNG pass through untouched. Returns (data, ct, ext, error)."""
+    low_ct = (ct or "").lower()
+    needs = (ext or "").lower() in _CONVERT_IMAGE_EXTS or any(
+        t in low_ct for t in ("heic", "heif", "webp", "tiff", "bmp", "avif")
+    )
+    if not needs:
+        return data, ct, ext, None
+    try:
+        import io
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+        except Exception:
+            pass  # HEIF opener optional; PIL handles webp/tiff/bmp natively
+        from PIL import Image
+        im = Image.open(io.BytesIO(data))
+        # Flatten transparency onto white so JPEG doesn't go black.
+        if im.mode in ("RGBA", "LA", "P"):
+            im = im.convert("RGBA")
+            bg = Image.new("RGB", im.size, (255, 255, 255))
+            bg.paste(im, mask=im.split()[-1])
+            im = bg
+        else:
+            im = im.convert("RGB")
+        out = io.BytesIO()
+        im.save(out, "JPEG", quality=90)
+        print(f"[convert] {ext or low_ct} → jpeg ({len(data)}→{out.tell()} bytes)")
+        return out.getvalue(), "image/jpeg", "jpg", None
+    except Exception as e:
+        print(f"[convert] failed: {type(e).__name__}: {e}")
+        return data, ct, ext, (
+            "این عکس فرمتی دارد که اینستاگرام قبول نمی‌کند (مثل HEIC) و تبدیلش ناموفق بود. "
+            "لطفاً نسخهٔ JPG همان عکس را بفرست."
+        )
+
+
 def _media_content_type(media_type, mime_type, file_name):
     content_type = (mime_type or "").split(";", 1)[0].strip().lower()
     inferred_type = mimetypes.guess_type(file_name or "")[0]
@@ -827,6 +868,13 @@ def upload_media(bot, file_id, media_type="image", mime_type=None, file_name=Non
     data, err = _download_from_telegram(bot, file_id, f".{ext}")
     if not data:
         return "", err or "دانلود نشد"
+
+    # Instagram/Zernio only accept JPEG/PNG images. iPhone HEIC/HEIF (and a few
+    # other formats) are rejected with HTTP 400 — convert them to JPEG first.
+    if media_type != "video":
+        data, ct, ext, err = _normalize_image_for_instagram(data, ct, ext)
+        if err:
+            return "", err
 
     name = f"{int(time.time())}_{uuid.uuid4().hex}.{ext}"
     if R2_STORAGE_CONFIGURED:
