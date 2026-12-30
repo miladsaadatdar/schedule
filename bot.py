@@ -131,7 +131,7 @@ def main_menu():
     markup.add(types.InlineKeyboardButton("🎬 مدل‌های محتوای پیج‌ها", callback_data="menu_content_models"))
     markup.add(types.InlineKeyboardButton("🗓 برنامهٔ هفته", callback_data="menu_weekplan"))
     markup.add(
-        types.InlineKeyboardButton("📅 لیست پست‌ها", callback_data="menu_list"),
+        types.InlineKeyboardButton("📊 وضعیت موجود", callback_data="menu_week_status"),
         types.InlineKeyboardButton("🗑 لغو پست", callback_data="menu_cancel")
     )
     return markup
@@ -237,7 +237,8 @@ def cmd_cancel_flow(message):
 
 
 @bot.callback_query_handler(func=lambda c: c.data in (
-    'menu_schedule', 'menu_feed', 'menu_story', 'menu_list', 'menu_cancel',
+    'menu_schedule', 'menu_feed', 'menu_story', 'menu_cancel',
+    'menu_week_status', 'menu_list',  # menu_list: button on old, already-sent menus
     'menu_caption_templates', 'menu_schedule_settings', 'menu_content_models',
     'menu_home', 'menu_weekplan', 'menu_signature'
 ))
@@ -247,9 +248,9 @@ def cb_menu(call):
         if call.data in ('menu_schedule', 'menu_feed', 'menu_story'):
             bot.delete_message(user_id, call.message.message_id)
             start_collection(user_id)
-        elif call.data == 'menu_list':
+        elif call.data in ('menu_week_status', 'menu_list'):
             bot.delete_message(user_id, call.message.message_id)
-            cmd_list(call.message)
+            show_week_status(user_id)
         elif call.data == 'menu_weekplan':
             bot.delete_message(user_id, call.message.message_id)
             show_week_plan(user_id)
@@ -2040,7 +2041,7 @@ def cb_publish_now(call):
         if not is_schedule_date_available(user_id, data["account_id"], scheduled_date):
             bot.answer_callback_query(
                 call.id,
-                "امروز برای این پیج پست ثبت شده؛ از /list_posts زمانش را تغییر بده "
+                "امروز برای این پیج پست ثبت شده؛ از «برنامهٔ هفته» زمانش را تغییر بده "
                 "یا پست ناموفق را اصلاح و دوباره زمان‌بندی کن.",
                 show_alert=True,
             )
@@ -2401,7 +2402,7 @@ def cb_confirm(call):
             ):
                 bot.send_message(
                     user_id,
-                    "⚠️ امروز برای این پیج پست ثبت شده است. از /list_posts زمان پست "
+                    "⚠️ امروز برای این پیج پست ثبت شده است. از «برنامهٔ هفته» زمان پست "
                     "قبلی را تغییر بده یا پست ناموفق را اصلاح و دوباره زمان‌بندی کن.",
                 )
                 show_publish_picker(user_id)
@@ -2443,13 +2444,13 @@ def cb_confirm(call):
         bot.send_message(
             user_id,
             f"✅ کار پست {post['id']} شروع شد. آپلود در پس‌زمینه انجام می‌شود؛ "
-            "می‌توانی هم‌زمان پست دیگری آماده کنی. نتیجه و خطاها در «لیست پست‌ها» می‌آیند.",
+            "می‌توانی هم‌زمان پست دیگری آماده کنی. نتیجه یا خطا را همین‌جا می‌فرستم.",
         )
     except Exception as e:
         print(f"[ERROR] cb_confirm failed: {type(e).__name__}")
         _notify_confirm_failure(
             call.message.chat.id,
-            "ثبت درخواست شروع نشد. پست در فهرست بررسی خطا را ببین و دوباره تلاش کن.",
+            "ثبت درخواست شروع نشد؛ دوباره تلاش کن.",
         )
     finally:
         with _confirm_lock:
@@ -2546,7 +2547,8 @@ def _process_post_in_background(user_id, post, data):
                 user_id, post_id, status="failed", error_message=message,
             )
             _notify_confirm_failure(
-                user_id, f"❌ پست {post_id} زمان‌بندی نشد.\n{message}"
+                user_id, f"❌ پست {post_id} زمان‌بندی نشد.\n{message}",
+                reply_markup=_retry_markup(post_id),
             )
             return
 
@@ -2609,7 +2611,7 @@ def _process_post_in_background(user_id, post, data):
                     _notify_confirm_failure(
                         user_id,
                         f"⚠️ پست {post_id} در زرنیو پیدا شد، اما ذخیرهٔ نتیجه در ربات "
-                        "ناموفق بود. وضعیت را در «لیست پست‌ها» بررسی کن.",
+                        "ناموفق بود. وضعیت را در «برنامهٔ هفته» بررسی کن.",
                     )
                 return
         message = (
@@ -2644,7 +2646,8 @@ def _process_post_in_background(user_id, post, data):
         )
         _notify_confirm_failure(
             user_id,
-            f"❌ پست {post_id} کامل نشد.\n{message}\nجزئیات را در «لیست پست‌ها» ببین.",
+            f"❌ پست {post_id} کامل نشد.\n{message}",
+            reply_markup=_retry_markup(post_id) if status == "failed" else None,
         )
 
 
@@ -2761,6 +2764,7 @@ def _process_story_batch(user_id, post, data):
                 _notify_confirm_failure(
                     user_id,
                     f"❌ استوری {index + 1} از {len(media_items)} ثبت نشد: {response}",
+                    reply_markup=_retry_markup(post_id),
                 )
                 return
             remote_id = (
@@ -2804,6 +2808,7 @@ def _process_story_batch(user_id, post, data):
             _notify_confirm_failure(
                 user_id,
                 f"❌ استوری {index + 1} منتشر نشد؛ برای حفظ ترتیب استوری‌های بعدی را متوقف کردم.\n{error}",
+                reply_markup=_retry_markup(post_id),
             )
             return
 
@@ -2909,9 +2914,17 @@ def _post_is_uploading(user_id, post_id):
     return bool(current and current.get("status") == "uploading")
 
 
-def _notify_confirm_failure(user_id, message):
+def _retry_markup(post_id):
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton(
+        "🔁 اصلاح و زمان‌بندی دوباره", callback_data=f"retryfailed_{post_id}"
+    ))
+    return markup
+
+
+def _notify_confirm_failure(user_id, message, reply_markup=None):
     try:
-        bot.send_message(user_id, message)
+        bot.send_message(user_id, message, reply_markup=reply_markup)
     except Exception as error:
         print(
             f"[ERROR] could not notify user after confirm failure: "
@@ -2949,74 +2962,12 @@ def cb_cancel(call):
     bot.send_message(call.message.chat.id, "❌ لغو شد!")
 
 
-# ─── لیست و لغو ───
+# ─── برنامهٔ هفته، وضعیت موجود و لغو ───
 
-@bot.message_handler(commands=['list_posts'])
-def cmd_list(message):
-    posts = get_user_posts(message.chat.id, include_failures=True)
-    if not posts:
-        bot.send_message(message.chat.id, "پست زمان‌بندی‌شده‌ای برای هیچ‌کدام از پیج‌ها نیست.")
-        return
-    posts.sort(key=lambda post: post.get("schedule_iso") or post.get("created_at") or "")
-    status_labels = {
-        "uploading": "در حال آپلود",
-        "pending": "زمان‌بندی‌شده",
-        "failed": "خطا",
-    }
-    for post in posts:
-        status_label = status_labels.get(
-            post.get("status"), post.get("status")
-        )
-        if (
-            post.get("status") == "uploading"
-            and post.get("post_type") == "story"
-            and post.get("story_media_items")
-        ):
-            status_label = "در حال انتشار به‌ترتیب"
-        next_story = next(
-            (
-                item for item in post.get("story_progress", [])
-                if item.get("status") != "published"
-            ),
-            None,
-        )
-        progress = ""
-        if next_story and next_story.get("status") == "waiting":
-            progress = (
-                f"\n🔄 استوری {next_story['index'] + 1} ثبت شده؛ "
-                "منتظر انتشار آن هستم تا بعدی را بفرستم."
-            )
-        model = f"\n🏷 مدل: {post['content_model']}" if post.get("content_model") else ""
-        error = f"\n⚠️ دلیل: {post['error_message']}" if post.get("error_message") else ""
-        text = (
-            f"📱 پیج: {post.get('account', 'نامشخص')}\n"
-            f"🆔 پست {post['id']} — {status_label}\n"
-            f"⏰ {post.get('schedule_time') or 'زمان مشخص نشده'}{model}{progress}\n"
-            f"📝 {post.get('caption', '')[:300]}{error}"
-        )
-        markup = types.InlineKeyboardMarkup()
-        if post.get("status") == "pending":
-            markup.add(
-                types.InlineKeyboardButton(
-                    "✏️ تغییر کپشن", callback_data=f"postcaption_{post['id']}"
-                ),
-                types.InlineKeyboardButton(
-                    "🕒 تغییر زمان", callback_data=f"posttime_{post['id']}"
-                ),
-            )
-            markup.add(types.InlineKeyboardButton(
-                "🖼 تغییر کاور", callback_data=f"postcover_{post['id']}"
-            ))
-        elif post.get("status") == "failed":
-            markup.add(types.InlineKeyboardButton(
-                "🔁 اصلاح و زمان‌بندی دوباره",
-                callback_data=f"retryfailed_{post['id']}",
-            ))
-        bot.send_message(message.chat.id, text, reply_markup=markup)
-
-
-_FA_WEEKDAYS = {0: "دوشنبه", 1: "سه‌شنبه", 2: "چهارشنبه", 3: "پنجشنبه", 4: "جمعه", 5: "شنبه", 6: "یکشنبه"}
-_TYPE_LABELS_PLAN = {"reel": "ریلز", "trial": "ترایال", "feed": "پست", "story": "استوری"}
+# The week plan and the week status are shown fully in English.
+_EN_WEEKDAYS = {0: "Monday", 1: "Tuesday", 2: "Wednesday", 3: "Thursday",
+                4: "Friday", 5: "Saturday", 6: "Sunday"}
+_TYPE_LABELS_PLAN = {"reel": "Reel", "trial": "Trial", "feed": "Post", "story": "Story"}
 
 
 def _account_tz_map():
@@ -3055,30 +3006,33 @@ def _post_controls(post):
     pid = post.get("id")
     if post.get("status") == "pending":
         markup.add(
-            types.InlineKeyboardButton("🕒 تغییر زمان", callback_data=f"posttime_{pid}"),
-            types.InlineKeyboardButton("✏️ تغییر کپشن", callback_data=f"postcaption_{pid}"),
+            types.InlineKeyboardButton("🕒 Change time", callback_data=f"posttime_{pid}"),
+            types.InlineKeyboardButton("✏️ Edit caption", callback_data=f"postcaption_{pid}"),
         )
         if post.get("post_type") not in ("trial", "story"):
-            markup.add(types.InlineKeyboardButton("🖼 تغییر کاور", callback_data=f"postcover_{pid}"))
-        markup.add(types.InlineKeyboardButton("🏷 منشن اکانت", callback_data=f"postmention_{pid}"))
-        markup.add(types.InlineKeyboardButton("🗑 لغو این پست", callback_data=f"cancelpost_{pid}"))
+            markup.add(types.InlineKeyboardButton("🖼 Change cover", callback_data=f"postcover_{pid}"))
+        markup.add(types.InlineKeyboardButton("🏷 Mention account", callback_data=f"postmention_{pid}"))
+        markup.add(types.InlineKeyboardButton("🗑 Cancel this post", callback_data=f"cancelpost_{pid}"))
     elif post.get("status") == "failed":
         markup.add(types.InlineKeyboardButton(
-            "🔁 اصلاح و زمان‌بندی دوباره", callback_data=f"retryfailed_{pid}"
+            "🔁 Fix and reschedule", callback_data=f"retryfailed_{pid}"
         ))
     return markup
 
 
+def _send_account_picker(user_id, prompt, prefix):
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("📋 All accounts", callback_data=f"{prefix}_all"))
+    for acc in get_zernio_accounts():
+        name = acc.get("name") or acc.get("username") or acc.get("_id", "?")
+        markup.add(types.InlineKeyboardButton(
+            f"📱 {name}", callback_data=f"{prefix}_acc_{acc.get('_id', '')}"))
+    bot.send_message(user_id, prompt, reply_markup=markup)
+
+
 def show_week_plan(user_id):
     """Entry point: let the user pick one account or all, then render the plan."""
-    accounts = get_zernio_accounts()
-    markup = types.InlineKeyboardMarkup()
-    markup.add(types.InlineKeyboardButton("📋 همهٔ اکانت‌ها", callback_data="wp_all"))
-    for acc in accounts:
-        name = acc.get("name") or acc.get("username") or acc.get("_id", "?")
-        acc_id = acc.get("_id", "")
-        markup.add(types.InlineKeyboardButton(f"📱 {name}", callback_data=f"wp_acc_{acc_id}"))
-    bot.send_message(user_id, "🗓 برنامهٔ کدام اکانت را می‌خواهی؟", reply_markup=markup)
+    _send_account_picker(user_id, "🗓 Which account's plan do you want?", "wp")
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "wp_all" or c.data.startswith("wp_acc_"))
@@ -3107,7 +3061,7 @@ def render_week_plan(user_id, account_filter=None):
     if account_filter:
         accounts = [a for a in accounts if str(a.get("_id")) == str(account_filter)]
     if not accounts:
-        bot.send_message(user_id, "❌ اکانتی پیدا نشد.")
+        bot.send_message(user_id, "❌ No account found.")
         return
 
     # local records (to attach edit controls + fast media preview)
@@ -3131,38 +3085,27 @@ def render_week_plan(user_id, account_filter=None):
         if err:
             errors.append((aname, err))
         for zp in zposts:
-            iso = zp.get("scheduled_utc")
-            if not iso:
+            teh = _utc_to_tehran(zp.get("scheduled_utc"))
+            if teh is None:
                 continue
-            raw = str(iso).replace("Z", "").split("+")[0].split(".")[0]
-            try:
-                dt_utc = datetime.fromisoformat(raw)
-            except ValueError:
-                continue
-            teh = dt_utc + timedelta(hours=3, minutes=30)  # UTC -> Tehran
             if teh >= now - timedelta(minutes=2):
                 items.append((teh, zp, aname))
     items.sort(key=lambda x: x[0])
 
-    # Tell the user plainly when a live read failed — they have no Zernio access.
-    if errors:
-        lines = ["⚠️ خواندنِ زندهٔ برنامه از زرنیو برای بعضی پیج‌ها ناموفق بود:"]
-        for aname, err in errors:
-            lines.append(f"• {aname}: {err}")
-        bot.send_message(user_id, "\n".join(lines))
+    _send_read_errors(user_id, errors)
 
     if not items:
         if not errors:
-            bot.send_message(user_id, "🗓 هیچ پستِ زمان‌بندی‌شده‌ای در صفِ زرنیو نیست.")
+            bot.send_message(user_id, "🗓 No scheduled posts in the Zernio queue.")
         return
 
     n_story = sum(1 for _, zp, _ in items if zp.get("post_type") == "story")
     n_post = len(items) - n_story
-    scope = "همهٔ اکانت‌ها" if not account_filter else (items[0][2] or "این پیج")
+    scope = "All accounts" if not account_filter else (items[0][2] or "this page")
     bot.send_message(
         user_id,
-        f"🗓 برنامهٔ پست‌های پیشِ‌رو (زنده از زرنیو) — {scope}\n"
-        f"مجموع: {n_post} پست/ریلز/ترایال و {n_story} استوری",
+        f"🗓 Upcoming posts (live from Zernio) — {scope}\n"
+        f"Total: {n_post} posts/reels/trials, {n_story} stories",
     )
 
     cur_date = None
@@ -3170,59 +3113,188 @@ def render_week_plan(user_id, account_filter=None):
         day = teh.date()
         if day != cur_date:
             cur_date = day
-            bot.send_message(user_id, f"📆 {_FA_WEEKDAYS[day.weekday()]} {day.strftime('%d/%m')}")
+            bot.send_message(user_id, f"📆 {_EN_WEEKDAYS[day.weekday()]} {day.strftime('%d/%m')}")
 
         local = local_by_zid.get(zp.get("zernio_id"))
-        label = _TYPE_LABELS_PLAN.get(zp.get("post_type"), "پست")
-        teh_iso = teh.isoformat()
-        equiv = _client_equiv_suffix(teh_iso, tzmap.get(str(zp.get("account_id"))))
-        caption = (zp.get("caption") or "").strip().replace("\n", " ")
-        caption = caption[:120] + "…" if len(caption) > 120 else caption
-        detail = f"🕒 {teh.strftime('%H:%M')}{equiv} — {label}\n📱 {aname}"
-        if caption:
-            detail += f"\n📝 {caption}"
+        detail = _post_detail(teh, zp, aname, tzmap)
         if not local:
-            detail += "\nℹ️ این پست در زرنیو هست ولی رکوردِ محلی ندارد؛ ویرایش از اینجا در دسترس نیست."
-
-        kb = _post_controls(local) if local else None
+            detail += "\nℹ️ This post is in Zernio but has no local record, so it can't be edited here."
         files = (local or {}).get("media_files") or []
-        first = files[0] if files else None
-        sent = False
-        # 0) If this post has a dedicated cover, show the cover first — that's
-        #    what actually appears on the grid.
-        local_cover = (local or {}).get("cover_url")
-        if local_cover:
-            try:
-                bot.send_photo(user_id, local_cover, caption="🖼 کاور:\n" + detail, reply_markup=kb)
-                sent = True
-            except Exception as e:
-                print(f"[week-plan] local cover send failed: {e}")
-        # 1) Local file we already have in Telegram → fastest, most reliable.
-        if not sent and first and first.get("file_id"):
-            try:
-                if first.get("type") == "video":
-                    bot.send_video(user_id, first["file_id"], caption=detail, reply_markup=kb)
-                elif first.get("type") == "document":
-                    bot.send_document(user_id, first["file_id"], caption=detail, reply_markup=kb)
-                else:
-                    bot.send_photo(user_id, first["file_id"], caption=detail, reply_markup=kb)
-                sent = True
-            except Exception as e:
-                print(f"[week-plan] local media send failed: {e}")
-        # 2) No local file (e.g. created directly in Zernio) → show the cover
-        #    from Zernio so we still SEE what the post looks like.
-        if not sent:
-            cover = zp.get("cover_url") or zp.get("media_url")
-            if cover:
-                try:
-                    bot.send_photo(user_id, cover, caption=detail, reply_markup=kb)
-                    sent = True
-                except Exception as e:
-                    print(f"[week-plan] zernio cover send failed: {e}")
-                    # Couldn't render as a photo (e.g. a raw video URL) → give the link.
-                    detail += f"\n🖼 کاور/رسانه: {cover}"
-        if not sent:
-            bot.send_message(user_id, detail, reply_markup=kb)
+        _send_post_card(
+            user_id, detail, zp,
+            local_cover=(local or {}).get("cover_url"),
+            local_file=files[0] if files else None,
+            kb=_post_controls(local) if local else None,
+        )
+
+
+def _utc_to_tehran(iso):
+    """Parse a Zernio UTC timestamp into a naive Tehran datetime, or None."""
+    if not iso:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(iso).replace("Z", "").split("+")[0].split(".")[0])
+    except ValueError:
+        return None
+    return parsed + TEHRAN_OFFSET
+
+
+def _send_read_errors(user_id, errors):
+    """Tell the user plainly when a live read failed — they have no Zernio access."""
+    if errors:
+        lines = ["⚠️ Could not read some pages live from Zernio:"]
+        lines += [f"• {aname}: {err}" for aname, err in errors]
+        bot.send_message(user_id, "\n".join(lines))
+
+
+def _post_detail(teh, zp, aname, tzmap):
+    label = _TYPE_LABELS_PLAN.get(zp.get("post_type"), "Post")
+    equiv = _client_equiv_suffix(teh.isoformat(), tzmap.get(str(zp.get("account_id"))))
+    caption = (zp.get("caption") or "").strip().replace("\n", " ")
+    caption = caption[:120] + "…" if len(caption) > 120 else caption
+    detail = f"🕒 {teh.strftime('%H:%M')}{equiv} — {label}\n📱 {aname}"
+    if caption:
+        detail += f"\n📝 {caption}"
+    return detail
+
+
+def _send_post_card(user_id, detail, zp, local_cover=None, local_file=None, kb=None):
+    """Send one post with the best preview we have."""
+    # 0) A dedicated cover first — that's what actually appears on the grid.
+    if local_cover:
+        try:
+            bot.send_photo(user_id, local_cover, caption="🖼 Cover:\n" + detail, reply_markup=kb)
+            return
+        except Exception as e:
+            print(f"[week-view] local cover send failed: {e}")
+    # 1) Local file we already have in Telegram → fastest, most reliable.
+    if local_file and local_file.get("file_id"):
+        send = {"video": bot.send_video, "document": bot.send_document}.get(
+            local_file.get("type"), bot.send_photo)
+        try:
+            send(user_id, local_file["file_id"], caption=detail, reply_markup=kb)
+            return
+        except Exception as e:
+            print(f"[week-view] local media send failed: {e}")
+    # 2) No local file (e.g. created directly in Zernio) → show the cover from
+    #    Zernio so we still SEE what the post looks like.
+    cover = zp.get("cover_url") or zp.get("media_url")
+    if cover:
+        try:
+            bot.send_photo(user_id, cover, caption=detail, reply_markup=kb)
+            return
+        except Exception as e:
+            print(f"[week-view] zernio cover send failed: {e}")
+            # Couldn't render as a photo (e.g. a raw video URL) → give the link.
+            detail += f"\n🖼 Cover/media: {cover}"
+    bot.send_message(user_id, detail, reply_markup=kb)
+
+
+# ─── وضعیت موجود: what was published this week, per page ───
+
+@bot.message_handler(commands=['week_status'])
+def cmd_week_status(message):
+    if not check_access(message):
+        return
+    show_week_status(message.chat.id)
+
+
+def show_week_status(user_id):
+    _send_account_picker(user_id, "📊 Which account's status do you want?", "ws")
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "ws_all" or c.data.startswith("ws_acc_"))
+def cb_week_status_filter(call):
+    user_id = call.message.chat.id
+    try:
+        bot.delete_message(user_id, call.message.message_id)
+    except Exception:
+        pass
+    account_filter = None if call.data == "ws_all" else call.data[len("ws_acc_"):]
+    bot.answer_callback_query(call.id)
+    try:
+        render_week_status(user_id, account_filter)
+    except Exception as e:
+        _report_error(user_id, "نمایش وضعیت موجود", e)
+
+
+def current_week_bounds(now):
+    """Saturday 00:00 of the current week and of the next one (Tehran time)."""
+    start = datetime.combine(
+        now.date() - timedelta(days=(now.weekday() - 5) % 7), time())
+    return start, start + timedelta(days=7)
+
+
+def _local_media_by_zernio_id(user_id):
+    """zernio post id -> (cover_url, telegram file) for posts this bot sent."""
+    media = {}
+    for post in get_user_posts(user_id) or []:
+        files = sorted(post.get("media_files") or [], key=lambda f: f.get("message_id", 0))
+        # A story batch is one local record but one Zernio post per file.
+        ids = post.get("zernio_post_ids") or [post.get("zernio_post_id")]
+        for index, zid in enumerate(ids):
+            if zid:
+                media[str(zid)] = (
+                    post.get("cover_url"), files[index] if index < len(files) else None)
+    return media
+
+
+def render_week_status(user_id, account_filter=None):
+    """Show, page by page, what was published this week (live from Zernio)."""
+    from zernio import list_published_posts
+    accounts = get_zernio_accounts()
+    if account_filter:
+        accounts = [a for a in accounts if str(a.get("_id")) == str(account_filter)]
+    if not accounts:
+        bot.send_message(user_id, "❌ No account found.")
+        return
+
+    start, end = current_week_bounds(tehran_now().replace(tzinfo=None))
+    bot.send_message(
+        user_id,
+        f"📊 Published this week (live from Zernio)\n"
+        f"Saturday {start.strftime('%d/%m')} → Saturday {end.strftime('%d/%m')}",
+    )
+    local_media = _local_media_by_zernio_id(user_id)
+    tzmap = {str(a.get("_id")): a.get("timezone") for a in accounts}
+    errors = []
+    for acc in accounts:
+        aname = acc.get("name") or acc.get("_id")
+        zposts, err = list_published_posts(
+            acc.get("_id"), acc.get("_zernio_api_key"), since_utc=start - TEHRAN_OFFSET)
+        if err:
+            # Never show a partial read as if it were the whole week.
+            errors.append((aname, err))
+            continue
+        items = []
+        for zp in zposts:
+            teh = _utc_to_tehran(zp.get("published_utc") or zp.get("scheduled_utc"))
+            if teh is not None and start <= teh < end:
+                items.append((teh, zp))
+        items.sort(key=lambda item: item[0])
+        if not items:
+            bot.send_message(user_id, f"📱 {aname}\nNothing published this week.")
+            continue
+
+        n_story = sum(1 for _, zp in items if zp.get("post_type") == "story")
+        days = list(dict.fromkeys(teh.date() for teh, _ in items))
+        bot.send_message(
+            user_id,
+            f"📱 {aname}\n"
+            f"Total: {len(items) - n_story} posts/reels/trials, {n_story} stories\n"
+            f"Days: {', '.join(_EN_WEEKDAYS[d.weekday()] for d in days)}",
+        )
+        cur_date = None
+        for teh, zp in items:
+            if teh.date() != cur_date:
+                cur_date = teh.date()
+                bot.send_message(
+                    user_id, f"📆 {_EN_WEEKDAYS[cur_date.weekday()]} {cur_date.strftime('%d/%m')}")
+            cover, file = local_media.get(zp.get("zernio_id"), (None, None))
+            _send_post_card(
+                user_id, _post_detail(teh, zp, aname, tzmap), zp,
+                local_cover=cover, local_file=file)
+    _send_read_errors(user_id, errors)
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("retryfailed_"))
@@ -3435,7 +3507,7 @@ def _start_post_update(user_id, post, update_values, cover_file=None):
         ).start()
         bot.send_message(
             user_id,
-            f"✅ تغییر پست {post['id']} شروع شد؛ نتیجه در فهرست پست‌ها نمایش داده می‌شود.",
+            f"✅ تغییر پست {post['id']} شروع شد؛ نتیجه را همین‌جا می‌فرستم.",
         )
     except RuntimeError as error:
         print(f"[ERROR] could not start post edit: {type(error).__name__}")
@@ -3529,7 +3601,7 @@ def _update_post_in_background(user_id, post, update_values, cover_file):
         update_post_fields(user_id, post["id"], error_message=message)
         _notify_confirm_failure(
             user_id,
-            f"❌ ویرایش پست {post['id']} انجام نشد. دلیل در فهرست پست‌ها ثبت شد.",
+            f"❌ ویرایش پست {post['id']} انجام نشد.\nدلیل: {type(error).__name__}",
         )
 
 
@@ -3591,8 +3663,7 @@ def _apply_post_update(user_id, post, update_values, cover_file):
         )
         _notify_confirm_failure(
             user_id,
-            f"❌ تغییر پست {post_id} انجام نشد ({response}). "
-            "دلیل در فهرست پست‌ها ثبت شد.",
+            f"❌ تغییر پست {post_id} انجام نشد ({response}).",
         )
         return
 
