@@ -4,7 +4,7 @@ from pgstore import load_state, save_state
 
 
 DEFAULT_WEEKDAYS = (5, 0, 2)
-DEFAULT_HOURS = (12, 19)
+DEFAULT_HOURS = (19,)
 _settings_lock = threading.RLock()
 
 
@@ -22,9 +22,7 @@ def get_schedule_settings(user_id):
             "weekdays": _valid_values(
                 user_settings.get("weekdays", DEFAULT_WEEKDAYS), range(7)
             ),
-            "hours": _valid_values(
-                user_settings.get("hours", DEFAULT_HOURS), range(24)
-            ),
+            "hours": _offered_hours(user_settings.get("hours", DEFAULT_HOURS)),
         }
 
 
@@ -48,8 +46,11 @@ def _toggle_value(user_id, setting_name, value, defaults):
         if not isinstance(user_settings, dict):
             raise ScheduleSettingsError("تنظیمات زمان‌بندی معتبر نیست.")
 
-        allowed = range(24 if setting_name == "hours" else 7)
-        current = _valid_values(user_settings.get(setting_name, defaults), allowed)
+        stored = user_settings.get(setting_name, defaults)
+        current = (
+            _offered_hours(stored) if setting_name == "hours"
+            else _valid_values(stored, range(7))
+        )
         if value in current:
             if len(current) == 1:
                 raise ScheduleSettingsError("حداقل یک گزینه باید فعال بماند.")
@@ -60,6 +61,12 @@ def _toggle_value(user_id, setting_name, value, defaults):
         user_settings[setting_name] = current
         _write_settings(settings)
         return get_schedule_settings(user_id)
+
+
+def _offered_hours(values):
+    """Drop saved hours that are no longer offered (e.g. the old 12:00 slot)."""
+    hours = [h for h in _valid_values(values, range(24)) if h in DEFAULT_HOURS]
+    return hours or list(DEFAULT_HOURS)
 
 
 def _valid_values(values, allowed):

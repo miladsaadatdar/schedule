@@ -603,7 +603,7 @@ def _download_from_telegram(bot, file_id, suffix):
     if timed_out:
         return None, (
             "دانلود فایلِ بزرگ بیش از حد طول کشید (دو بار تلاش شد). "
-            "اگر فایل خیلی حجیم است کمی فشرده‌ترش کن یا دوباره از «لیست پست‌ها» تلاش کن."
+            "اگر فایل خیلی حجیم است کمی فشرده‌ترش کن یا دوباره تلاش کن."
         )
     return None, (
         "فایل بزرگ‌تر از محدودیت تلگرام است، اما دانلود جایگزین Pyrogram/MTProto ناموفق شد. "
@@ -1226,21 +1226,38 @@ def find_scheduled_post(account_id, caption, schedule_time_iso, api_key):
 
 
 def list_scheduled_posts(account_id, api_key):
-    """Return all currently-scheduled posts for this account, live from Zernio.
-    Each item: {zernio_id, caption, scheduled_utc, post_type, media_url, cover_url, account_id}.
-    Returns (posts, error): error is a human-readable Persian string when the
-    live read failed (so the caller can tell the user plainly, since they have
-    no direct Zernio access), else None."""
+    """Return all currently-scheduled posts for this account, live from Zernio."""
+    return _list_posts(account_id, api_key, "scheduled")
+
+
+def list_published_posts(account_id, api_key, since_utc):
+    """Return posts published through Zernio for this account since `since_utc`
+    (naive UTC). Publishing updates a post, so updatedSince cannot miss one; it
+    can include older posts edited since, so callers still filter by time."""
+    posts, error = _list_posts(
+        account_id, api_key, "published,partial",
+        updatedSince=since_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    # "partial" = published on some platforms only; keep it if ours succeeded.
+    return [p for p in posts if p["platform_status"] in (None, "published")], error
+
+
+def _list_posts(account_id, api_key, status, **filters):
+    """Page through Zernio posts of one account.
+    Each item: {zernio_id, caption, scheduled_utc, published_utc, platform_status,
+    post_type, media_url, cover_url, account_id}.
+    Returns (posts, error): error is a human-readable English string (shown in
+    the English week views) when the live read failed, else None."""
     out = []
     if not account_id:
-        return out, "شناسهٔ این پیج مشخص نیست."
+        return out, "This page has no Zernio account id."
     if not api_key:
-        return out, "این پیج در جدول profiles کلیدِ زرنیو (zernio_api_key) ندارد."
+        return out, "This page has no zernio_api_key in the profiles table."
     cursor = None
     seen = set()
     try:
         while True:
-            params = {"accountId": account_id, "status": "scheduled", "limit": 100, "view": "full"}
+            params = {"accountId": account_id, "status": status, "limit": 100, "view": "full", **filters}
             if cursor:
                 params["cursor"] = cursor
             r = requests.get(
@@ -1250,25 +1267,29 @@ def list_scheduled_posts(account_id, api_key):
                 timeout=20,
             )
             if not r.ok:
-                print(f"[list-scheduled] HTTP {r.status_code}")
+                print(f"[list-posts] HTTP {r.status_code}")
                 if r.status_code in (401, 403):
-                    return out, f"زرنیو دسترسی را رد کرد (HTTP {r.status_code}) — کلیدِ این پیج نامعتبر یا منقضی است."
+                    return out, f"Zernio denied access (HTTP {r.status_code}) — this page's key is invalid or expired."
                 if r.status_code == 404:
-                    return out, "این پیج در زرنیو پیدا نشد (HTTP 404)."
+                    return out, "This page was not found in Zernio (HTTP 404)."
                 if r.status_code == 429:
-                    return out, "زرنیو موقتاً درخواست‌ها را محدود کرده (HTTP 429)؛ کمی بعد دوباره امتحان کن."
-                return out, f"زرنیو پاسخِ خطا داد (HTTP {r.status_code})."
+                    return out, "Zernio is rate-limiting requests (HTTP 429); try again shortly."
+                return out, f"Zernio returned an error (HTTP {r.status_code})."
             body = r.json()
             posts = body.get("posts") if isinstance(body, dict) else None
             if not isinstance(posts, list):
-                break
+                return out, "Zernio sent an unexpected response."
             for p in posts:
                 if not isinstance(p, dict):
                     continue
                 post_type = "feed"
+                published_utc = None
+                platform_status = None
                 for plat in p.get("platforms", []):
                     if not isinstance(plat, dict) or str(plat.get("accountId")) != str(account_id):
                         continue
+                    published_utc = plat.get("publishedAt")
+                    platform_status = plat.get("status")
                     psd = plat.get("platformSpecificData") or {}
                     if isinstance(psd, dict):
                         if psd.get("trialParams"):
@@ -1304,6 +1325,8 @@ def list_scheduled_posts(account_id, api_key):
                     "zernio_id": str(p.get("_id") or p.get("id") or ""),
                     "caption": p.get("content") or "",
                     "scheduled_utc": p.get("scheduledFor"),
+                    "published_utc": published_utc,
+                    "platform_status": platform_status,
                     "post_type": post_type,
                     "media_url": media_url,
                     "cover_url": cover_url,
@@ -1315,12 +1338,12 @@ def list_scheduled_posts(account_id, api_key):
                 break
             seen.add(cursor)
     except requests.Timeout:
-        return out, "ارتباط با زرنیو زمان‌بر شد (timeout)؛ وضعیت شبکه یا زرنیو را بررسی کن."
+        return out, "Zernio timed out; try again shortly."
     except requests.ConnectionError:
-        return out, "اتصال به زرنیو برقرار نشد؛ کمی بعد دوباره امتحان کن."
+        return out, "Could not connect to Zernio; try again shortly."
     except Exception as e:
-        print(f"[list-scheduled] error: {type(e).__name__}")
-        return out, f"خطای غیرمنتظره هنگام خواندن از زرنیو ({type(e).__name__})."
+        print(f"[list-posts] error: {type(e).__name__}")
+        return out, f"Unexpected error while reading from Zernio ({type(e).__name__})."
     return out, None
 
 

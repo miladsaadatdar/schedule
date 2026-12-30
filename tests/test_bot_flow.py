@@ -97,6 +97,7 @@ def load_bot_module():
     zernio_module.upload_media = lambda *args, **kwargs: ("url", None)
     zernio_module.get_zernio_accounts = lambda: []
     zernio_module.ZERNIO_API_KEYS = []
+    zernio_module._shared_config = lambda *args, **kwargs: None
     stubs = {
         "telebot": telebot_module,
         "pyrogram": pyrogram_module,
@@ -1001,47 +1002,99 @@ class BotFlowTests(unittest.TestCase):
             ["first-video", "later-image"],
         )
 
-    def test_post_list_shows_each_account_and_upload_error(self):
-        message = self.message(123, text="/list_posts")
-        with patch.object(
-            bot,
-            "get_user_posts",
-            return_value=[
-                {
-                    "id": 1,
-                    "account": "پیج اول",
-                    "status": "pending",
-                    "schedule_time": "شنبه 10/12 ساعت 12:00",
-                    "caption": "کپشن اول",
-                    "zernio_post_id": "remote-1",
-                },
-                {
-                    "id": 2,
-                    "account": "پیج دوم",
-                    "status": "failed",
-                    "schedule_time": "دوشنبه 12/12 ساعت 19:00",
-                    "caption": "کپشن دوم",
-                    "error_message": "اتصال به فضای ذخیره‌سازی برقرار نشد",
-                },
-            ],
-        ):
-            bot.cmd_list(message)
+    def _render(self, render, published=None, scheduled=None, local=(), now=None):
+        """Run a week view against fake Zernio data; return the sent texts."""
+        accounts = [
+            {"_id": "a1", "name": "Page One", "_zernio_api_key": "key-1"},
+            {"_id": "a2", "name": "Page Two", "_zernio_api_key": "key-2"},
+        ]
+        self.calls = []
 
-        self.assertEqual(len(bot.bot.sent_messages), 2)
-        self.assertIn("پیج اول", bot.bot.sent_messages[0][1])
-        self.assertTrue(any(
-            "تغییر کپشن" in button.text
-            for row in bot.bot.sent_messages[0][2]["reply_markup"].keyboard
-            for button in row
-        ))
-        self.assertIn("پیج دوم", bot.bot.sent_messages[1][1])
-        self.assertIn("اتصال به فضای ذخیره‌سازی", bot.bot.sent_messages[1][1])
-        self.assertTrue(any(
-            "اصلاح و زمان‌بندی دوباره" in button.text
-            and button.callback_data == "retryfailed_2"
-            for row in bot.bot.sent_messages[1][2]["reply_markup"].keyboard
-            for button in row
-        ))
+        def fake(data):
+            def read(account_id, api_key, **kwargs):
+                self.calls.append((account_id, api_key, kwargs))
+                return (data or {}).get(account_id, ([], None))
+            return read
+
+        zernio = python_types.ModuleType("zernio")
+        zernio.list_published_posts = fake(published)
+        zernio.list_scheduled_posts = fake(scheduled)
+        zernio.get_zernio_accounts = lambda: accounts
+        self.photos = []
+        with patch.dict(sys.modules, {"zernio": zernio}), \
+                patch.object(bot, "get_zernio_accounts", return_value=accounts), \
+                patch.object(bot, "get_user_posts", return_value=list(local)), \
+                patch.object(bot, "tehran_now", return_value=now), \
+                patch.object(bot.bot, "send_photo", create=True,
+                             side_effect=lambda c, f, **k: self.photos.append((f, k))), \
+                patch.object(bot.bot, "send_video", create=True,
+                             side_effect=lambda c, f, **k: self.photos.append((f, k))), \
+                patch.object(bot.bot, "send_document", create=True):
+            render(123)
+        return [text for _, text, _ in bot.bot.sent_messages]
+
+    def test_week_bounds_run_saturday_to_saturday(self):
+        for now in (datetime(2026, 12, 26), datetime(2026, 12, 30, 19), datetime(2027, 1, 1, 23, 59)):
+            self.assertEqual(
+                bot.current_week_bounds(now),
+                (datetime(2026, 12, 26), datetime(2027, 1, 2)),
+            )
+        self.assertEqual(bot.current_week_bounds(datetime(2027, 1, 2))[0], datetime(2027, 1, 2))
+
+    def test_week_status_shows_published_posts_per_page_for_this_week_only(self):
+        def post(zid, published, kind="feed"):
+            return {"zernio_id": zid, "published_utc": published, "scheduled_utc": None,
+                    "post_type": kind, "caption": f"caption {zid}", "account_id": "a1"}
+
+        texts = self._render(
+            bot.render_week_status,
+            published={"a1": ([
+                post("late", "2026-12-28T15:30:00.000Z", "reel"),
+                # 20:30 UTC Friday is already Saturday 00:00 in Tehran.
+                post("first", "2026-12-25T20:30:00.000Z"),
+                post("last-week", "2026-12-25T20:29:00.000Z"),
+            ], None)},
+            local=[{"zernio_post_id": "late", "media_files": [{"file_id": "tg", "type": "video"}]}],
+            now=datetime(2026, 12, 30, 19),
+        )
+        joined = "\n".join(texts)
+        self.assertIn("Days: Saturday, Monday", joined)
+        self.assertIn("caption first", joined)
+        self.assertNotIn("last-week", joined)
+        self.assertIn("📱 Page Two\nNothing published this week.", texts)
+        self.assertEqual(self.photos[0][0], "tg")
+        self.assertIn("🕒 19:00 — Reel", self.photos[0][1]["caption"])
+        self.assertIsNone(self.photos[0][1]["reply_markup"])
+        # Each page is read only with its own key.
+        self.assertEqual([c[:2] for c in self.calls], [("a1", "key-1"), ("a2", "key-2")])
+        self.assertEqual(self.calls[0][2]["since_utc"], datetime(2026, 12, 25, 20, 30))
+
+    def test_week_status_reports_failed_read_instead_of_an_empty_week(self):
+        texts = self._render(
+            bot.render_week_status, published={"a1": ([], "HTTP 401")},
+            now=datetime(2026, 12, 30, 19))
+        self.assertNotIn("📱 Page One\nNothing published this week.", texts)
+        self.assertIn("• Page One: HTTP 401", texts[-1])
+
+    def test_week_plan_is_fully_english(self):
+        texts = self._render(
+            bot.render_week_plan,
+            scheduled={"a1": ([{
+                "zernio_id": "z1", "scheduled_utc": "2026-12-31T15:30:00Z",
+                "post_type": "feed", "caption": "hi", "account_id": "a1",
+            }], None), "a2": ([], "HTTP 500")},
+            local=[{"id": 1, "status": "pending", "zernio_post_id": "z1", "post_type": "feed"}],
+            now=datetime(2026, 12, 30, 19),
+        )
+        buttons = [b.text for row in bot.bot.sent_messages[-1][2]["reply_markup"].keyboard for b in row]
+        self.assertIn("📆 Thursday 31/12", texts)
+        self.assertIn("🕒 19:00 — Post", texts[-1])
+        self.assertNotRegex("\n".join(texts + buttons), "[\u0600-\u06ff]")
+
+    def test_menu_replaces_post_list_with_week_status(self):
+        buttons = {b.callback_data: b.text for row in bot.main_menu().keyboard for b in row}
+        self.assertIn("وضعیت موجود", buttons["menu_week_status"])
+        self.assertNotIn("menu_list", buttons)
 
     def test_retry_failed_post_restores_saved_media_and_starts_recovery_flow(self):
         user_id = 123
@@ -1487,9 +1540,7 @@ class BotFlowTests(unittest.TestCase):
             "publish_day_0", "publish_day_1", "publish_day_2",
             "publish_day_3", "publish_day_4", "publish_day_5", "publish_day_6",
         ])
-        self.assertEqual(callbacks[-3:], [
-            "publish_hour_12", "publish_hour_19", "menu_home"
-        ])
+        self.assertEqual(callbacks[-2:], ["publish_hour_19", "menu_home"])
 
 
 if __name__ == "__main__":
